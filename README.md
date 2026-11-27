@@ -57,7 +57,7 @@ The bot speaks Ukrainian.
 
 ## Stack
 
-- Python 3.11+, asyncio
+- Python 3.11–3.15, asyncio
 - [aiogram 3](https://docs.aiogram.dev/)
 - SQLite via aiosqlite
 - aiohttp for the LLM APIs, cryptography (Fernet) for stored keys
@@ -74,28 +74,60 @@ The bot speaks Ukrainian.
 - **API keys** are encrypted with Fernet before they reach SQLite. The encryption key comes from
   `SECRET_KEY` or is generated once into `data/secret.key`.
 - **Reminders** run as a background task next to polling and check due tasks every 30 seconds.
+  A reminder is marked as sent only after Telegram accepts it, so a dropped connection delays it
+  instead of losing it.
 - **AI providers** are called over plain HTTP with no SDKs, so adding one is a single function.
+  A model that is overloaded, rate-limited or no longer exists hands over to the next one in the list.
+- **Startup** waits for Telegram instead of crashing when the network is not up yet (autostart at logon),
+  and a lock file next to the database stops a second copy of the bot from running.
+- **Every message is checked against Telegram's HTML rules in the tests**: a fake Bot API session parses
+  markup the way Telegram does, so a stray `<` fails a test instead of silencing the bot.
 
 ## Running locally
+
+Python 3.11–3.15 is supported.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-cp .env.example .env             # set BOT_TOKEN
-python -m nosi_tempo
+cp .env.example .env             # Windows: copy .env.example .env, then set BOT_TOKEN
+python -m nosi_tempo             # or: python main.py
 ```
 
-On Windows, `pythonw scripts
-un_hidden.pyw` runs the bot without a console window and writes the log
-to `data/bot.log`, which is handy as a Task Scheduler action at logon.
+### Windows autostart
 
-Docker:
+`pythonw scripts\run_hidden.pyw` runs the bot without a console window and writes the log to
+`data\bot.log`. If the Python that starts it has no dependencies installed, the script restarts itself
+with `.venv\Scripts\pythonw.exe` from the project folder.
+
+To start the bot at logon, create a task in Task Scheduler:
+
+- Trigger: *At log on*.
+- Action: *Start a program*, program `C:\path\to\nosi-tempo\.venv\Scripts\pythonw.exe`,
+  arguments `scripts\run_hidden.pyw`, start in `C:\path\to\nosi-tempo`.
+- Settings: untick *Stop the task if it runs longer than 3 days*, otherwise Windows stops the bot
+  on the third day.
+
+### Docker
 
 ```bash
 docker build -t nosi-tempo .
 docker run -d --env-file .env -v tempo:/data nosi-tempo
 ```
+
+## If it doesn't work
+
+Look at the console or at `data/bot.log` first: every startup problem is written there in plain words.
+
+| In the log | What to do |
+|---|---|
+| `Не встановлено пакет ...` | install the dependencies into the Python that runs the bot: `python -m pip install -r requirements.txt`, or activate `.venv` first |
+| `BOT_TOKEN порожній` | create `.env` next to `README.md` (not `.env.txt`) and paste the token from @BotFather |
+| `Telegram не прийняв BOT_TOKEN` | the token was revoked or mistyped: get the current one in @BotFather, `/mybots` → API Token |
+| `Telegram недоступний ... Наступна спроба` | no connection to api.telegram.org yet; the bot keeps retrying on its own |
+| `Бот уже запущений` | another copy is running (often the autostart one): stop it in Task Manager first |
+| `Conflict: terminated by other getUpdates request` | the same token runs somewhere else, e.g. on a server: keep only one copy |
 
 ## Tests
 
@@ -105,18 +137,24 @@ python -m pytest
 ```
 
 Covered: the quick-add and duration parsers, recurrence rules, task views, timers, reports,
-encrypted key storage and the schema migration.
+encrypted key storage, the schema migration, settings, startup, and the bot's handlers end to end:
+`tests/telegram_fake.py` runs the real dispatcher against a fake Bot API that rejects requests
+the way Telegram does (broken HTML, oversized text, bad buttons, unanswered callbacks).
 
 ## Structure
 
 ```
+main.py           shortcut: python main.py
 nosi_tempo/
-  __main__.py     entry point: polling and the reminder loop
+  __main__.py     entry point: logging, startup, polling and the reminder loop
+  config.py       settings from .env and the environment
   bot.py          handlers, inline keyboards, reminders
   db.py           SQLite schema and queries
   parse.py        quick-add and duration parsing
   ai.py           Gemini, Claude and OpenAI-compatible clients
   fmt.py          message formatting
+scripts/
+  run_hidden.pyw  Windows: run without a console window
 tests/
 ```
 
