@@ -187,3 +187,37 @@ def test_assistant_falls_back_to_next_model(tmp_path, monkeypatch):
         await s.close()
 
     asyncio.run(go())
+
+
+def test_concurrent_timer_starts_keep_a_single_running_entry(tmp_path):
+    async def go():
+        s = Store(tmp_path / "r.db", ZoneInfo("Europe/Kyiv"))
+        await s.open()
+        await s.ensure_user(UID, "me")
+        # два швидкі натискання «Старт таймера» раніше падали на унікальному індексі
+        await asyncio.gather(*(s.start(UID, title=f"t{i}") for i in range(5)))
+        rows = await s._all("SELECT COUNT(*) AS n FROM entries WHERE user_id = ? AND stopped_at IS NULL", (UID,))
+        assert rows[0]["n"] == 1
+        await s.stop(UID)
+
+        recent = await s.recent_titles(UID, 5)
+        entry = await s.entry(UID, recent[0]["id"])
+        assert entry["title"] == recent[0]["title"]
+        assert await s.entry(UID + 1, recent[0]["id"]) is None  # чужі записи не видно
+        await s.close()
+
+    asyncio.run(go())
+
+
+def test_broken_reminder_row_does_not_stop_the_others(tmp_path):
+    async def go():
+        s = Store(tmp_path / "m.db", ZoneInfo("Europe/Kyiv"))
+        await s.open()
+        await s.ensure_user(UID, "me")
+        good = await s.add_task(UID, parse_task("вода сьогодні о 00:00", s.today()))
+        bad = await s.add_task(UID, parse_task("зламана сьогодні о 00:00", s.today()))
+        await s._run("UPDATE tasks SET due_time = 'колись' WHERE id = ?", (bad["id"],))
+        assert [t["id"] for t in await s.due_reminders()] == [good["id"]]
+        await s.close()
+
+    asyncio.run(go())

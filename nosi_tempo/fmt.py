@@ -9,6 +9,15 @@ MONTHS = ["січ", "лют", "бер", "квіт", "трав", "черв", "л�
 WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
 
 
+def short(text: str, n: int = 30) -> str:
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def h(value: object) -> str:
+    # усе, що підставляємо в HTML-повідомлення, проходить тут: Telegram відкидає повідомлення з голим «<»
+    return escape(str(value), quote=False)
+
+
 def duration(seconds: int) -> str:
     seconds = max(0, int(seconds))
     hours, rest = divmod(seconds, 3600)
@@ -19,14 +28,15 @@ def duration(seconds: int) -> str:
         return f"{hours} год"
     if minutes:
         return f"{minutes} хв"
-    return "<1 хв"
+    # не «<1 хв»: у HTML-режимі Telegram сприймає «<1» як тег і не надсилає повідомлення
+    return "менше хвилини"
 
 
 def clock(seconds: int) -> str:
     seconds = max(0, int(seconds))
-    h, rest = divmod(seconds, 3600)
+    h_, rest = divmod(seconds, 3600)
     m, s = divmod(rest, 60)
-    return f"{h}:{m:02d}:{s:02d}"
+    return f"{h_}:{m:02d}:{s:02d}"
 
 
 def day(d: date | str | None, today: date) -> str:
@@ -70,17 +80,16 @@ PRIORITY_MARK = {1: "!!! ", 2: "!! ", 3: "! ", 4: ""}
 
 def task_line(task: dict, today: date, n: int | None = None) -> str:
     head = f"{n}. " if n is not None else ""
-    title = escape(task["title"])
     mark = PRIORITY_MARK.get(task.get("priority", 4), "")
     meta = task_meta(task, today)
-    line = f"{head}{mark}<b>{title}</b>"
+    line = f"{head}{mark}<b>{h(short(task['title'], 120))}</b>"
     if meta:
-        line += f"\n    <i>{escape(meta)}</i>"
+        line += f"\n    <i>{h(meta)}</i>"
     return line
 
 
 def bar(value: int, top: int, width: int = 14) -> str:
     if top <= 0:
         return ""
-    filled = round(width * value / top)
+    filled = max(0, min(width, round(width * value / top)))
     return "█" * filled + "░" * (width - filled)

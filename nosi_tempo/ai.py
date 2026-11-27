@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import re
 from datetime import datetime
 
 import aiohttp
 
 from .config import Settings
-from .db import Store
+from .db import Store, now
 from .fmt import WEEKDAYS_SHORT, duration, task_meta
 from .parse import parse_task
 
@@ -16,12 +18,42 @@ KEY_HELP = {
     "claude": ("console.anthropic.com/settings/keys", "оплата за використання"),
     "openai": ("platform.openai.com/api-keys", "оплата за використання"),
 }
-# асистент додає задачі рядками «ADD: ...», ми їх парсимо і прибираємо з відповіді
-RX_ADD = re.compile(r"^\s*ADD:\s*(.+?)\s*$", re.MULTILINE)
+MODEL_SETTING = {"gemini": "GEMINI_MODEL", "claude": "ANTHROPIC_MODEL", "openai": "OPENAI_MODEL"}
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta"
+CLAUDE_URL = "https://api.anthropic.com/v1"
+
+# асистент додає задачі рядками «ADD: ...»; моделі інколи оформлюють їх як пункт списку чи жирним
+RX_ADD = re.compile(r"^[ \t]*(?:[-*•][ \t]*)?\**[ \t]*ADD[ \t]*\**[ \t]*:[ \t]*\**[ \t]*(.+?)[ \t]*$", re.MULTILINE)
+MAX_ADDED = 20
+
+# API-ключ — це латиниця, цифри, «-», «_» і «.» без пробілів; посилання чи звичайна фраза сюди не підходять
+RX_KEY = re.compile(r"[A-Za-z0-9_\-.]{20,300}")
+KEY_PREFIXES = (("AIza", "gemini"), ("sk-ant-", "claude"), ("sk-", "openai"))
 
 
 class AIError(Exception):
     pass
+
+
+# модель перевантажена, вичерпано ліміт, її немає або вона не відповіла вчасно — пробуємо наступну
+class Busy(Exception):
+    def __init__(self, reason: str = "busy") -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def looks_like_key(text: str) -> bool:
+    return bool(RX_KEY.fullmatch(text.strip()))
+
+
+def guess_provider(text: str) -> str | None:
+    text = text.strip()
+    if not looks_like_key(text):
+        return None
+    for prefix, provider in KEY_PREFIXES:
+        if text.startswith(prefix):
+            return provider
+    return None
 
 
 async def pick_provider(store: Store, user_id: int) -> str | None:
@@ -50,8 +82,7 @@ async def build_context(store: Store, user_id: int) -> str:
         lines.append("- немає")
     lines.append("")
     if running:
-        elapsed = int(datetime.now().timestamp()) - running["started_at"]
-        lines.append(f"Таймер іде: «{running['title']}», вже {duration(elapsed)}.")
+        lines.append(f"Таймер іде: «{running['title']}», вже {duration(now() - running['started_at'])}.")
     else:
         lines.append("Таймер зараз не запущено.")
     lines.append(f"Час за 7 днів: {duration(week['total'])}.")
@@ -74,39 +105,53 @@ ADD: <назва> <дата/час словами> #<проєкт> !<1-4>
 {context}
 """
 
-
-# модель перевантажена або не відповіла вчасно — варто спробувати наступну
-class Busy(Exception):
-    pass
-
-
 ATTEMPT_TIMEOUT = aiohttp.ClientTimeout(total=25)
-RETRY_STATUSES = {429, 500, 502, 503, 504}
+BUSY_STATUSES = {408, 409, 425}
+
+
+def _error_message(data: object, status: int) -> str:
+    err = data.get("error") if isinstance(data, dict) else None
+    if isinstance(err, dict) and err.get("message"):
+        return str(err["message"])[:300]
+    if isinstance(err, str) and err:
+        return err[:300]
+    return f"помилка {status}"
 
 
 async def _post(session: aiohttp.ClientSession, label: str, url: str, headers: dict, body: dict) -> dict:
     try:
         async with session.post(url, headers=headers, json=body, timeout=ATTEMPT_TIMEOUT) as r:
-            data = await r.json(content_type=None)
-            if r.status in RETRY_STATUSES:
-                raise Busy()
-            if r.status >= 400:
-                err = data.get("error", {}) if isinstance(data, dict) else {}
-                raise AIError(f"{label}: {err.get('message', r.status) if isinstance(err, dict) else err}")
-            return data
-    except (aiohttp.ClientError, TimeoutError) as exc:
-        raise Busy() from exc
+            status, raw = r.status, await r.text()
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        raise Busy("busy") from exc
+    try:
+        data = json.loads(raw) if raw else {}
+    except ValueError:
+        data = {}  # проксі чи балансувальник інколи віддають HTML замість JSON
+    if status == 429:
+        raise Busy("limit")
+    if status == 404:
+        raise Busy("missing")  # модель перейменували або вимкнули — є сенс спробувати наступну
+    if status >= 500 or status in BUSY_STATUSES:
+        raise Busy("busy")
+    if status in (401, 403):
+        raise AIError(f"{label} відхилив ключ: {_error_message(data, status)}. Додай новий через /ai.")
+    if status >= 400:
+        raise AIError(f"{label}: {_error_message(data, status)}")
+    if not isinstance(data, dict):
+        raise Busy("busy")
+    return data
 
 
 async def _claude(s: Settings, model: str, key: str, session, system: str, msgs: list[dict]) -> str:
     data = await _post(
         session,
         "Claude",
-        "https://api.anthropic.com/v1/messages",
+        f"{CLAUDE_URL}/messages",
         {"x-api-key": key, "anthropic-version": "2023-06-01"},
         {"model": model, "max_tokens": 1500, "system": system, "messages": msgs},
     )
-    return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    return "".join(b.get("text", "") for b in data.get("content") or [] if b.get("type") == "text")
 
 
 async def _openai(s: Settings, model: str, key: str, session, system: str, msgs: list[dict]) -> str:
@@ -117,7 +162,13 @@ async def _openai(s: Settings, model: str, key: str, session, system: str, msgs:
         {"Authorization": f"Bearer {key}"},
         {"model": model, "messages": [{"role": "system", "content": system}, *msgs]},
     )
-    return data["choices"][0]["message"]["content"] or ""
+    choices = data.get("choices") or []
+    if not choices:
+        raise Busy("empty")
+    content = (choices[0].get("message") or {}).get("content") or ""
+    if isinstance(content, list):  # деякі OpenAI-сумісні API віддають список частин
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return content
 
 
 async def _gemini(s: Settings, model: str, key: str, session, system: str, msgs: list[dict]) -> str:
@@ -128,14 +179,14 @@ async def _gemini(s: Settings, model: str, key: str, session, system: str, msgs:
     data = await _post(
         session,
         "Gemini",
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        f"{GEMINI_URL}/models/{model}:generateContent",
         {"x-goog-api-key": key},
         {"systemInstruction": {"parts": [{"text": system}]}, "contents": contents},
     )
     candidates = data.get("candidates") or []
     if not candidates:
-        raise Busy()
-    parts = candidates[0].get("content", {}).get("parts", [])
+        raise Busy("empty")  # запит відфільтровано або модель нічого не повернула
+    parts = (candidates[0].get("content") or {}).get("parts") or []
     return "".join(p.get("text", "") for p in parts if not p.get("thought"))
 
 
@@ -149,9 +200,9 @@ def models_for(s: Settings, provider: str) -> list[str]:
 
 def _check_request(s: Settings, provider: str, key: str) -> tuple[str, dict]:
     if provider == "gemini":
-        return "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {"x-goog-api-key": key}
+        return f"{GEMINI_URL}/models?pageSize=1", {"x-goog-api-key": key}
     if provider == "claude":
-        return "https://api.anthropic.com/v1/models?limit=1", {"x-api-key": key, "anthropic-version": "2023-06-01"}
+        return f"{CLAUDE_URL}/models?limit=1", {"x-api-key": key, "anthropic-version": "2023-06-01"}
     return f"{s.openai_base_url}/models", {"Authorization": f"Bearer {key}"}
 
 
@@ -164,35 +215,66 @@ async def check_key(s: Settings, provider: str, key: str) -> bool | None:
                 if r.status in (400, 401, 403):
                     return False
                 return r.status < 300 or None
-    except (aiohttp.ClientError, TimeoutError):
+    except (aiohttp.ClientError, asyncio.TimeoutError):
         return None
+
+
+def _failure(name: str, models: list[str], reasons: list[str]) -> str:
+    label = LABELS[name]
+    if reasons and all(r == "limit" for r in reasons):
+        return f"У {label} вичерпано ліміт запитів для твого ключа. Спробуй пізніше або підключи іншу модель у /ai."
+    if reasons and all(r == "missing" for r in reasons):
+        return (
+            f"{label} не знає жодної з моделей: {', '.join(models)}. "
+            f"Власник бота має оновити {MODEL_SETTING[name]} у .env."
+        )
+    if reasons and all(r == "empty" for r in reasons):
+        return f"{label} повернув порожню відповідь. Спробуй сформулювати інакше."
+    return f"{label} зараз перевантажений і не відповідає. Спробуй за кілька хвилин."
 
 
 async def ask(settings: Settings, store: Store, user_id: int, message: str) -> dict:
     name = await pick_provider(store, user_id)
-    key = await store.ai_key(user_id, name) if name else None
-    if not name or not key:
+    if not name:
         raise AIError("Асистент не підключений. Додай свій ключ командою /ai.")
+    key = await store.ai_key(user_id, name)
+    if not key:
+        # запис є, але не розшифровується: змінився SECRET_KEY або data/secret.key
+        await store.delete_ai_key(user_id, name)
+        raise AIError(
+            f"Не вдалося прочитати збережений ключ {LABELS[name]}: схоже, змінився ключ шифрування бота. "
+            "Додай його ще раз через /ai."
+        )
+    models = models_for(settings, name)
+    if not models:
+        raise AIError(f"Для {LABELS[name]} не задано жодної моделі: перевір {MODEL_SETTING[name]} у .env.")
+
     history = await store.ai_history(user_id, 12)
     msgs = [{"role": h["role"], "content": h["content"]} for h in history]
     msgs.append({"role": "user", "content": message})
     system = SYSTEM.format(context=await build_context(store, user_id))
 
-    reply = None
+    reply, reasons = None, []
     async with aiohttp.ClientSession() as session:
         # моделі з налаштувань пробуємо по черзі, поки одна не відповість
-        for model in models_for(settings, name):
+        for model in models:
             try:
-                reply = (await CALLS[name](settings, model, key, session, system, msgs)).strip()
-                break
-            except Busy:
+                text = (await CALLS[name](settings, model, key, session, system, msgs)).strip()
+            except Busy as exc:
+                reasons.append(exc.reason)
                 continue
+            if text:
+                reply = text
+                break
+            reasons.append("empty")
     if reply is None:
-        raise AIError(f"{LABELS[name]} зараз перевантажений і не відповідає. Спробуй за кілька хвилин.")
+        raise AIError(_failure(name, models, reasons))
 
     added = []
-    for line in RX_ADD.findall(reply):
-        added.append(await store.add_task(user_id, parse_task(line, store.today())))
+    for line in RX_ADD.findall(reply)[:MAX_ADDED]:
+        line = line.strip("* ")
+        if line:
+            added.append(await store.add_task(user_id, parse_task(line, store.today())))
     visible = RX_ADD.sub("", reply).strip() or "Готово."
 
     await store.ai_remember(user_id, "user", message)

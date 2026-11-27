@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -10,6 +12,8 @@ import aiosqlite
 from cryptography.fernet import Fernet, InvalidToken
 
 from .parse import Parsed, next_due
+
+log = logging.getLogger(__name__)
 
 SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -101,7 +105,8 @@ class Store:
         self.tz = tz
         self.fernet = Fernet(secret_key or Fernet.generate_key())
         self.db: aiosqlite.Connection | None = None
-
+        # старт і стоп таймера йдуть під замком: два швидкі натискання не мають створити два записи
+        self._timer = asyncio.Lock()
 
     async def open(self) -> None:
         if str(self.path) != ":memory:":
@@ -128,9 +133,10 @@ class Store:
             return dict(row) if row else None
 
     async def _run(self, sql: str, params: Any = ()) -> int:
-        cur = await self.db.execute(sql, params)
+        async with self.db.execute(sql, params) as cur:
+            rowid = cur.lastrowid
         await self.db.commit()
-        return cur.lastrowid
+        return rowid
 
     def today(self) -> date:
         return datetime.now(self.tz).date()
@@ -141,11 +147,10 @@ class Store:
     def day_start(self, d: date) -> int:
         return int(datetime(d.year, d.month, d.day, tzinfo=self.tz).timestamp())
 
-
     async def ensure_user(self, user_id: int, name: str) -> None:
         await self._run(
             "INSERT INTO users (id, name, created_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
+            "ON CONFLICT(id) DO UPDATE SET name = excluded.name WHERE users.name IS NOT excluded.name",
             (user_id, name, now()),
         )
 
@@ -193,7 +198,6 @@ class Store:
             rest = await self.ai_key_providers(user_id)
             await self.set_ai_provider(user_id, rest[0] if rest else None)
 
-
     async def projects(self, user_id: int) -> list[dict]:
         rows = await self._all(
             """
@@ -208,10 +212,11 @@ class Store:
         return sorted(rows, key=lambda r: r["name"].casefold())
 
     async def project_id(self, user_id: int, name: str | None, create: bool = True) -> int | None:
+        name = (name or "").strip()[:60]
         if not name:
             return None
         # NOCASE у SQLite працює лише з ASCII, тому кирилицю порівнюємо тут
-        key = name.strip().casefold()
+        key = name.casefold()
         rows = await self._all("SELECT id, name, archived FROM projects WHERE user_id = ?", (user_id,))
         row = next((r for r in rows if r["name"].casefold() == key), None)
         if row:
@@ -222,9 +227,8 @@ class Store:
             return None
         return await self._run(
             "INSERT INTO projects (user_id, name, created_at) VALUES (?, ?, ?)",
-            (user_id, name.strip()[:60], now()),
+            (user_id, name, now()),
         )
-
 
     async def add_task(self, user_id: int, parsed: Parsed, notes: str = "") -> dict:
         project_id = await self.project_id(user_id, parsed.project)
@@ -343,14 +347,18 @@ class Store:
         )
         due = []
         for r in rows:
-            at = datetime.fromisoformat(f"{r['due_date']}T{r['due_time']}").replace(tzinfo=self.tz)
+            try:
+                at = datetime.fromisoformat(f"{r['due_date']}T{r['due_time']}").replace(tzinfo=self.tz)
+            except ValueError:
+                # один зіпсований рядок не повинен зупиняти нагадування для всіх
+                log.warning("задача %s має неправильну дату %r %r", r["id"], r["due_date"], r["due_time"])
+                continue
             if at <= current:
                 due.append(r)
         return due
 
     async def mark_reminded(self, task_id: int) -> None:
         await self._run("UPDATE tasks SET reminded = 1 WHERE id = ?", (task_id,))
-
 
     async def running(self, user_id: int) -> dict | None:
         return await self._one(
@@ -370,22 +378,29 @@ class Store:
         project: str | None = None,
         project_id: int | None = None,
     ) -> dict:
-        stamp = now()
-        await self.stop(user_id, stamp)
-        if task_id:
-            task = await self.task(user_id, task_id)
-            if task:
-                title = title or task["title"]
-                project_id = project_id or task["project_id"]
-        if project and not project_id:
-            project_id = await self.project_id(user_id, project)
-        await self._run(
-            "INSERT INTO entries (user_id, task_id, project_id, title, started_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, task_id, project_id, (title or "Без назви")[:200], stamp),
-        )
-        return await self.running(user_id)
+        async with self._timer:
+            stamp = now()
+            await self._stop(user_id, stamp)
+            if task_id:
+                task = await self.task(user_id, task_id)
+                if task:
+                    title = title or task["title"]
+                    project_id = project_id or task["project_id"]
+                else:
+                    task_id = None  # задачу вже видалили, а запис часу все одно потрібен
+            if project and not project_id:
+                project_id = await self.project_id(user_id, project)
+            await self._run(
+                "INSERT INTO entries (user_id, task_id, project_id, title, started_at) VALUES (?, ?, ?, ?, ?)",
+                (user_id, task_id, project_id, (title or "Без назви")[:200], stamp),
+            )
+            return await self.running(user_id)
 
     async def stop(self, user_id: int, stamp: int | None = None) -> dict | None:
+        async with self._timer:
+            return await self._stop(user_id, stamp)
+
+    async def _stop(self, user_id: int, stamp: int | None = None) -> dict | None:
         entry = await self.running(user_id)
         if not entry:
             return None
@@ -419,10 +434,18 @@ class Store:
             (user_id, until or now() + 1, now(), since),
         )
 
+    async def entry(self, user_id: int, entry_id: int) -> dict | None:
+        return await self._one(
+            f"SELECT {ENTRY_COLUMNS} FROM entries e LEFT JOIN projects p ON p.id = e.project_id "
+            "WHERE e.id = ? AND e.user_id = ?",
+            (entry_id, user_id),
+        )
+
     async def recent_titles(self, user_id: int, limit: int = 5) -> list[dict]:
         return await self._all(
             """
-            SELECT e.title, e.task_id, e.project_id, p.name AS project, MAX(e.started_at) AS last
+            SELECT MAX(e.id) AS id, e.title, e.task_id, e.project_id, p.name AS project,
+                   MAX(e.started_at) AS last
             FROM entries e LEFT JOIN projects p ON p.id = e.project_id
             WHERE e.user_id = ? AND e.stopped_at IS NOT NULL
             GROUP BY e.title, e.project_id
@@ -475,7 +498,6 @@ class Store:
             "by_task": ranked(by_task)[:10],
             "by_day": [{"date": k, "seconds": v} for k, v in by_day.items()],
         }
-
 
     async def ai_history(self, user_id: int, limit: int = 20) -> list[dict]:
         rows = await self._all(

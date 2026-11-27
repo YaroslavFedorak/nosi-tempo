@@ -42,20 +42,34 @@ RX_RECUR = {
 }
 RX_IN_DAYS = _rx(r"(?:через|in)\s+(\d{1,3})\s*(?:дні|днів|день|дня|days?)")
 RX_IN_WEEK = _rx(r"(?:через\s+тиждень|in\s+a\s+week|next\s+week|наступного\s+тижня)")
-RX_ISO = _rx(r"(\d{4})-(\d{2})-(\d{2})")
-RX_DMY = _rx(r"(\d{1,2})\.(\d{1,2})(?:\.(\d{2,4}))?")
+# прийменник перед датою («до 12.11», «на 2026-12-01») теж прибираємо з назви
+_ON = r"(?:(?:на|до|в|у|on|by)\s+)?"
+RX_ISO = _rx(_ON + r"(\d{4})-(\d{2})-(\d{2})")
+RX_DMY = _rx(_ON + r"(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})")
+# місяць лише двома цифрами, а одиниця після числа означає кількість: «1.5 кг» і «3.10 кг» — не дати
+RX_DM = _rx(
+    _ON + r"(\d{1,2})\.(\d{2})"
+    r"(?!\s*(?:кг|г|л|мл|грн|км|м|см|мм|шт|kg|g|l|ml|km|m|cm|mm|pcs|uah|usd|eur)(?![\w'])|\s*[%$€₴])"
+)
 RX_WORDS = {
     0: _rx(r"(?:сьогодні|сьогодня|today|tod)"),
     1: _rx(r"(?:завтра|tomorrow|tmr)"),
     2: _rx(r"(?:післязавтра)"),
 }
 RX_WEEKDAY = _rx(rf"(?:(?:у|в|на|до|this|next|on)\s+)?({_WD})")
-RX_TIME_PREFIXED = _rx(r"(?:о|об|в|at|@)\s*(\d{1,2})(?::(\d{2}))?")
-RX_TIME_BARE = _rx(r"(\d{1,2}):(\d{2})")
+# час розбираємо раніше за дати, тож «о 10.30» — це час, а не 10 жовтня
+RX_TIMES = [
+    _rx(r"(?:о|об|at|@)\s*(\d{1,2})(?:[:.](\d{2}))?"),
+    _rx(r"(?:в|у)\s*(\d{1,2}):(\d{2})"),
+    _rx(r"в\s*(\d{1,2})(?![.,:]\d)"),
+    _rx(r"(\d{1,2}):(\d{2})"),
+]
 RX_PROJECT = re.compile(r"(?<![\w])#([\w'\-/]+)", re.UNICODE)
 RX_PRIORITY = _rx(r"(?:!([1-4])|p([1-4]))")
+_HOURS = r"(?:годин[аиу]?|год|hours?|hrs?|h|г|ч)"
+_MINUTES = r"(?:хвилин[аиу]?|хв|minutes?|mins?|m|м)"
 RX_DURATION = re.compile(
-    r"(?<![\w.:])(?:(\d+(?:[.,]\d+)?)\s*(?:h|hr|год|г|ч)\.?\s*)?(?:(\d+)\s*(?:m|min|хв|м)\.?)?(?![\w])",
+    rf"(?<![\w.:])(?:(\d+(?:[.,]\d+)?)\s*{_HOURS}\.?\s*)?(?:(\d+)\s*{_MINUTES}\.?)?(?![\w])",
     re.IGNORECASE,
 )
 RX_HMM = _rx(r"(\d{1,2}):(\d{2})")
@@ -89,6 +103,14 @@ def _clean(text: str) -> str:
     return text.strip(" ,;-–—")
 
 
+def split_project(raw: str) -> tuple[str, str | None]:
+    # «/go код #api» → ("код", "api"); апостроф нормалізуємо, як у задачах, щоб не плодити двійників проєкту
+    text = _norm(raw)
+    if not (m := RX_PROJECT.search(text)):
+        return _clean(text), None
+    return _clean(_cut(text, m)), m.group(1).replace("_", " ")
+
+
 def next_weekday(today: date, wd: int, include_today: bool = False) -> date:
     delta = (wd - today.weekday()) % 7
     if delta == 0 and not include_today:
@@ -118,7 +140,10 @@ def next_due(due: date, recur: str, today: date) -> date:
         return d
     step = {"daily": 1, "weekly": 7}.get(recur)
     if step is None and recur.startswith("every:"):
-        step = max(1, int(recur.split(":", 1)[1]))
+        try:
+            step = max(1, int(recur.split(":", 1)[1]))
+        except ValueError:
+            step = 1
     step = step or 1
     d = due + timedelta(days=step)
     while d <= today:
@@ -151,7 +176,16 @@ def parse_task(raw: str, today: date) -> Parsed:
         p.priority = int(m.group(1) or m.group(2))
         text = _cut(text, m)
 
-    # повтори розбираємо першими, бо «кожного понеділка» — це не просто понеділок
+    for rx in RX_TIMES:
+        if m := rx.search(text):
+            hour = int(m.group(1))
+            minute = int(m.group(2)) if rx.groups >= 2 and m.group(2) else 0
+            if hour < 24 and minute < 60:
+                p.due_time = f"{hour:02d}:{minute:02d}"
+                text = _cut(text, m)
+                break
+
+    # повтори розбираємо першими серед дат, бо «кожного понеділка» — це не просто понеділок
     if m := RX_EVERY_WD.search(text):
         p.recur = "weekly"
         p.due_date = next_weekday(today, WEEKDAYS[m.group(1).lower()], include_today=True)
@@ -184,14 +218,17 @@ def parse_task(raw: str, today: date) -> Parsed:
             except ValueError:
                 pass
         elif m := RX_DMY.search(text):
-            day, month, year = int(m.group(1)), int(m.group(2)), m.group(3)
+            y = int(m.group(3))
             try:
-                if year:
-                    y = int(year)
-                    p.due_date = date(y + 2000 if y < 100 else y, month, day)
-                else:
-                    d = date(today.year, month, day)
-                    p.due_date = d if d >= today else date(today.year + 1, month, day)
+                p.due_date = date(y + 2000 if y < 100 else y, int(m.group(2)), int(m.group(1)))
+                text = _cut(text, m)
+            except ValueError:
+                pass
+        elif m := RX_DM.search(text):
+            day, month = int(m.group(1)), int(m.group(2))
+            try:
+                d = date(today.year, month, day)
+                p.due_date = d if d >= today else date(today.year + 1, month, day)
                 text = _cut(text, m)
             except ValueError:
                 pass
@@ -207,13 +244,6 @@ def parse_task(raw: str, today: date) -> Parsed:
     if p.due_date is None and (m := RX_WEEKDAY.search(text)):
         p.due_date = next_weekday(today, WEEKDAYS[m.group(1).lower()])
         text = _cut(text, m)
-
-    m = RX_TIME_PREFIXED.search(text) or RX_TIME_BARE.search(text)
-    if m:
-        hour, minute = int(m.group(1)), int(m.group(2) or 0)
-        if hour < 24 and minute < 60:
-            p.due_time = f"{hour:02d}:{minute:02d}"
-            text = _cut(text, m)
 
     if p.recur and p.due_date is None:
         p.due_date = today

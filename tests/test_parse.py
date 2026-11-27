@@ -2,7 +2,7 @@ from datetime import date
 
 import pytest
 
-from nosi_tempo.parse import next_due, parse_duration, parse_task
+from nosi_tempo.parse import next_due, parse_duration, parse_task, split_project
 
 MON = date(2026, 11, 9)  # понеділок
 
@@ -93,3 +93,44 @@ def test_next_due_skips_past_days():
 )
 def test_duration(text, seconds, title):
     assert parse_duration(text) == (seconds, title)
+
+
+@pytest.mark.parametrize(
+    "text, title, due, time",
+    [
+        ("Купити 1.5 кг цукру", "Купити 1.5 кг цукру", None, None),  # кількість, а не 1 травня
+        ("Купити 3.10 кг", "Купити 3.10 кг", None, None),
+        ("Знижка 3.10%", "Знижка 3.10%", None, None),
+        ("Зустріч о 10.30", "Зустріч", MON, "10:30"),
+        ("Звіт в 12.11", "Звіт", date(2026, 11, 12), None),
+        ("Здати до 1.5.2026", "Здати", date(2026, 5, 1), None),
+        ("Дзвінок у 15:00", "Дзвінок", MON, "15:00"),
+        ("Зустріч в 12.11 о 15:00", "Зустріч", date(2026, 11, 12), "15:00"),
+        ("Ретро кожного понеділка о 11", "Ретро", MON, "11:00"),
+    ],
+)
+def test_numbers_dates_and_times_are_not_confused(text, title, due, time):
+    p = parse_task(text, MON)
+    assert (p.title, p.due_date, p.due_time) == (title, due, time)
+
+
+@pytest.mark.parametrize(
+    "text, seconds, title",
+    [
+        ("2 години дизайн", 7200, "дизайн"),
+        ("30 хвилин читання", 1800, "читання"),
+        ("1 година 15 хвилин дзвінок", 4500, "дзвінок"),
+    ],
+)
+def test_duration_in_words(text, seconds, title):
+    assert parse_duration(text) == (seconds, title)
+
+
+def test_project_in_commands_matches_project_in_tasks():
+    # раніше /go з «ʼ» створював окремий проєкт поруч із «'» із задач
+    assert split_project("Біг #здоровʼя") == ("Біг", parse_task("Біг #здоровʼя", MON).project)
+    assert split_project("без проєкту") == ("без проєкту", None)
+
+
+def test_broken_recurrence_does_not_crash():
+    assert next_due(MON, "every:abc", MON) == date(2026, 11, 10)
