@@ -66,3 +66,50 @@ def test_logging_goes_to_file_without_console(tmp_path, monkeypatch):
             handler.close()
         root.handlers[:] = saved_handlers
         root.setLevel(saved_level)
+
+
+def test_other_process_holding_the_lock_blocks_start(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from nosi_tempo.config import ROOT
+
+    lock = tmp_path / "t.lock"
+    code = (
+        "import sys, time; from pathlib import Path; sys.path.insert(0, sys.argv[2]);"
+        "from nosi_tempo.__main__ import SingleInstance;"
+        "lock = SingleInstance(Path(sys.argv[1])); print(lock.acquire(), flush=True); time.sleep(60)"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code, str(lock), str(ROOT)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == "True"
+        assert not entry.SingleInstance(lock).acquire()
+    finally:
+        proc.kill()
+        proc.wait()
+    # процес завершився — ОС знімає блокування (у Windows не миттєво)
+    mine = entry.SingleInstance(lock)
+    for _ in range(50):
+        if mine.acquire():
+            break
+        time.sleep(0.1)
+    assert mine.file is not None
+    mine.release()
+
+
+def test_ukrainian_log_survives_a_non_utf8_pipe(tmp_path):
+    import subprocess
+    import sys
+
+    from nosi_tempo.config import ROOT
+
+    # як у Windows із перенаправленням у файл: stderr у кодуванні cp1252
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from nosi_tempo.__main__ import utf8_output, log, setup_logging;"
+        "utf8_output(); setup_logging(''); log.error('памʼять → /mybots')"
+    )
+    env = {**__import__("os").environ, "PYTHONIOENCODING": "cp1252"}
+    out = subprocess.run([sys.executable, "-c", code, str(ROOT)], capture_output=True, env=env, timeout=60)
+    assert "памʼять → /mybots" in out.stderr.decode("utf-8")
+    assert b"Logging error" not in out.stderr

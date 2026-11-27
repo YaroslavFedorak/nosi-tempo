@@ -12,6 +12,18 @@ if __package__ in (None, ""):
     # запуск файлом напряму (python nosi_tempo/__main__.py або кнопка Run в IDE)
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+
+def utf8_output() -> None:
+    # у файл чи pipe Windows пише в кодуванні системи (cp1251, cp1252), де немає «ʼ» чи «→»:
+    # без цього українські повідомлення губилися б з UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None and not stream.isatty():
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 try:
     from aiogram import Bot, Dispatcher
     from aiogram.client.default import DefaultBotProperties
@@ -30,6 +42,7 @@ try:
 except ImportError as exc:
     if (exc.name or "").startswith("nosi_tempo"):
         raise
+    utf8_output()
     sys.exit(
         f"Не встановлено пакет {exc.name or exc}. Встанови залежності для цього Python:\n"
         f'    "{sys.executable}" -m pip install -r requirements.txt\n'
@@ -85,7 +98,18 @@ class SingleInstance:
         return True
 
     def release(self) -> None:
-        if self.file:
+        if not self.file:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                # Windows знімає блокування при закритті файлу не одразу, тож знімаємо його явно
+                self.file.seek(0)
+                msvcrt.locking(self.file.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
             self.file.close()
             self.file = None
 
@@ -155,6 +179,7 @@ async def run() -> None:
 
 
 def main() -> int:
+    utf8_output()
     load_env()
     setup_logging(log_file())
     try:
