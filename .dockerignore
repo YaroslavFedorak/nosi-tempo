@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+.venv/
+venv/
+.git/
+brand/
+tests/
+**/__pycache__/

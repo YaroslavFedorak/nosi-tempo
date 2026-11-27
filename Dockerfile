@@ -5,6 +5,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY nosi_tempo ./nosi_tempo
 
-ENV DB_PATH=/data/tempo.db
-VOLUME /data
+# дані монтуються ззовні: docker run -v tempo:/data ...
+ENV DB_PATH=/data/tempo.db PYTHONUNBUFFERED=1
 CMD ["python", "-m", "nosi_tempo"]
