@@ -85,7 +85,7 @@ TASK_COLUMNS = """
     t.id, t.title, t.notes, t.priority, t.due_date, t.due_time, t.recur, t.done_at,
     t.project_id, p.name AS project,
     COALESCE((SELECT SUM(COALESCE(e.stopped_at, :now) - e.started_at)
-              FROM entries e WHERE e.task_id = t.id), 0) AS tracked
+              FROM entries e WHERE e.task_id = t.id AND e.user_id = t.user_id), 0) AS tracked
 """
 
 ENTRY_COLUMNS = """
@@ -203,7 +203,7 @@ class Store:
             """
             SELECT p.id, p.name,
                    (SELECT COUNT(*) FROM tasks t
-                    WHERE t.project_id = p.id AND t.done_at IS NULL) AS open
+                    WHERE t.project_id = p.id AND t.user_id = p.user_id AND t.done_at IS NULL) AS open
             FROM projects p
             WHERE p.user_id = ? AND p.archived = 0
             """,
@@ -317,11 +317,11 @@ class Store:
             base = date.fromisoformat(task["due_date"]) if task["due_date"] else self.today()
             nxt = next_due(base, task["recur"], self.today())
             await self._run(
-                "UPDATE tasks SET due_date = ?, reminded = 0 WHERE id = ?",
-                (nxt.isoformat(), task_id),
+                "UPDATE tasks SET due_date = ?, reminded = 0 WHERE id = ? AND user_id = ?",
+                (nxt.isoformat(), task_id, user_id),
             )
         else:
-            await self._run("UPDATE tasks SET done_at = ? WHERE id = ?", (now(), task_id))
+            await self._run("UPDATE tasks SET done_at = ? WHERE id = ? AND user_id = ?", (now(), task_id, user_id))
         return await self.task(user_id, task_id)
 
     async def reopen_task(self, user_id: int, task_id: int) -> dict | None:

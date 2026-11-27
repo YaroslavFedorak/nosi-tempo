@@ -247,3 +247,24 @@ def test_non_text_messages_get_a_hint(tmp_path):
         assert u.tg.sent(before) == ["Я розумію лише текст: напиши задачу словами або відкрий /help."]
 
     run(tmp_path, scenario)
+
+
+def test_tampered_buttons_cannot_reach_other_users_data(tmp_path):
+    async def scenario(u, store):
+        other = Client(DP, BOT, TG, next(UIDS))
+        await other.send("Чужа таємниця #секрет")
+        await other.send("/go Чужий таймер")
+        await other.send("/stop")
+        task = (await store.tasks(other.uid, "all"))[0]
+        entry = (await store.recent_titles(other.uid, 1))[0]
+
+        await u.send("/today")
+        done = await u.press("", data=chat.TaskCb(action="done", id=task["id"]).pack())
+        assert done["alert"] and (await store.task(other.uid, task["id"]))["done_at"] is None
+        peek = await u.press("", data=chat.ListCb(view="project", pid=task["project_id"]).pack())
+        assert not any("Чужа" in t or "секрет" in t for t in peek["texts"])
+        again = await u.press("", data=chat.TimerCb(action="again", n=entry["id"]).pack())
+        assert again["answer"] == "Цього запису вже немає"
+        assert await store.running(u.uid) is None
+
+    run(tmp_path, scenario)

@@ -141,6 +141,10 @@ encrypted key storage, the schema migration, settings, startup, and the bot's ha
 `tests/telegram_fake.py` runs the real dispatcher against a fake Bot API that rejects requests
 the way Telegram does (broken HTML, oversized text, bad buttons, unanswered callbacks).
 
+GitHub Actions runs the suite on Windows and Linux with Python 3.11–3.15 on every push, and also checks
+that the real api.telegram.org rejection of a made-up token reaches the log in plain words, and that on
+Windows `pythonw scripts\run_hidden.pyw` writes the reason for stopping to `data\bot.log`.
+
 ## Structure
 
 ```
