@@ -134,3 +134,23 @@ def test_project_in_commands_matches_project_in_tasks():
 
 def test_broken_recurrence_does_not_crash():
     assert next_due(MON, "every:abc", MON) == date(2026, 11, 10)
+
+
+@pytest.mark.parametrize(
+    "text, title, due, time",
+    [
+        ("Купити Sun Tzu", "Купити Sun Tzu", None, None),  # англійське скорочення без прийменника — не день
+        ("Підготуватись до SAT", "Підготуватись до SAT", None, None),
+        ("Call mom on fri", "Call mom", date(2026, 11, 13), None),
+        ("Зустріч в 2 корпусі", "Зустріч в 2 корпусі", None, None),
+        ("Зустріч в 9 завтра", "Зустріч", date(2026, 11, 10), "09:00"),
+        ("Купити хліб завтра.", "Купити хліб.", date(2026, 11, 10), None),
+        ("Зустріч о 7 вечора", "Зустріч", MON, "19:00"),
+        ("Дзвінок в 3 дня", "Дзвінок", MON, "15:00"),
+        ("Сон о 11 ночі", "Сон", MON, "23:00"),
+        ("Call at 5pm", "Call", MON, "17:00"),
+    ],
+)
+def test_everyday_phrases(text, title, due, time):
+    p = parse_task(text, MON)
+    assert (p.title, p.due_date, p.due_time) == (title, due, time)

@@ -21,6 +21,9 @@ for idx, names in enumerate(
         WEEKDAYS[name] = idx
 
 _WD = "|".join(sorted(map(re.escape, WEEKDAYS), key=len, reverse=True))
+_EN_SHORT = {"mon", "tue", "wed", "thu", "fri", "sat", "sun"}
+_WD_BARE = "|".join(sorted(map(re.escape, set(WEEKDAYS) - _EN_SHORT), key=len, reverse=True))
+_WD_EN = "|".join(sorted(_EN_SHORT, key=len, reverse=True))
 
 # межі слова з урахуванням кирилиці та апострофа всередині слова (п'ятниця)
 L = r"(?<![\w'#])"
@@ -56,14 +59,20 @@ RX_WORDS = {
     1: _rx(r"(?:завтра|tomorrow|tmr)"),
     2: _rx(r"(?:післязавтра)"),
 }
-RX_WEEKDAY = _rx(rf"(?:(?:у|в|на|до|this|next|on)\s+)?({_WD})")
+# англійські скорочення — лише з прийменником: «Sun Tzu» чи «до SAT» — не дні тижня
+RX_WEEKDAY = _rx(
+    rf"(?:(?:(?:у|в|на|до|this|next|on|by)\s+)?(?P<wd>{_WD_BARE})|(?:this|next|on|by)\s+(?P<en>{_WD_EN}))"
+)
+_PART = r"(?:\s*(?P<part>ранку|вечора|дня|ночі|am|pm))?"
 # час розбираємо раніше за дати, тож «о 10.30» — це час, а не 10 жовтня
 RX_TIMES = [
-    _rx(r"(?:о|об|at|@)\s*(\d{1,2})(?:[:.](\d{2}))?"),
-    _rx(r"(?:в|у)\s*(\d{1,2}):(\d{2})"),
-    _rx(r"в\s*(\d{1,2})(?![.,:]\d)"),
-    _rx(r"(\d{1,2}):(\d{2})"),
+    _rx(rf"(?:о|об|at|@)\s*(?P<h>\d{{1,2}})(?:[:.](?P<m>\d{{2}}))?{_PART}"),
+    _rx(rf"(?:в|у)\s*(?P<h>\d{{1,2}}):(?P<m>\d{{2}}){_PART}"),
+    _rx(rf"(?P<h>\d{{1,2}}):(?P<m>\d{{2}}){_PART}"),
 ]
+# «в 9» — час, лише якщо стоїть у кінці фрази або з «ранку/вечора»: «в 2 корпусі» — не час.
+# Перевіряємо після дат, щоб «в 9 завтра» теж спрацювало
+RX_TIME_V = _rx(r"в\s*(?P<h>\d{1,2})(?![.,:]\d)(?:\s*(?P<part>ранку|вечора|дня|ночі)|(?=\s*(?:$|[,.;!?)])))")
 RX_PROJECT = re.compile(r"(?<![\w])#([\w'\-/]+)", re.UNICODE)
 RX_PRIORITY = _rx(r"(?:!([1-4])|p([1-4]))")
 _HOURS = r"(?:годин[аиу]?|год|hours?|hrs?|h|г|ч)"
@@ -98,8 +107,24 @@ def _cut(text: str, m: re.Match[str]) -> str:
     return text[: m.start()] + " " + text[m.end() :]
 
 
+def _clock(m: re.Match[str]) -> str | None:
+    groups = m.groupdict()
+    hour, minute = int(groups["h"]), int(groups.get("m") or 0)
+    part = (groups.get("part") or "").lower()
+    if part in ("вечора", "pm") and 1 <= hour <= 11:
+        hour += 12
+    elif part == "дня" and 1 <= hour <= 6:
+        hour += 12
+    elif part == "ночі" and 9 <= hour <= 11:
+        hour += 12
+    elif part in ("ночі", "am") and hour == 12:
+        hour = 0
+    return f"{hour:02d}:{minute:02d}" if hour < 24 and minute < 60 else None
+
+
 def _clean(text: str) -> str:
     text = re.sub(r"\s{2,}", " ", text).strip()
+    text = re.sub(r"\s+([,.;!?])", r"\1", text)  # «Купити хліб .» після вирізаної дати
     return text.strip(" ,;-–—")
 
 
@@ -177,13 +202,10 @@ def parse_task(raw: str, today: date) -> Parsed:
         text = _cut(text, m)
 
     for rx in RX_TIMES:
-        if m := rx.search(text):
-            hour = int(m.group(1))
-            minute = int(m.group(2)) if rx.groups >= 2 and m.group(2) else 0
-            if hour < 24 and minute < 60:
-                p.due_time = f"{hour:02d}:{minute:02d}"
-                text = _cut(text, m)
-                break
+        if (m := rx.search(text)) and (clock := _clock(m)):
+            p.due_time = clock
+            text = _cut(text, m)
+            break
 
     # повтори розбираємо першими серед дат, бо «кожного понеділка» — це не просто понеділок
     if m := RX_EVERY_WD.search(text):
@@ -242,7 +264,11 @@ def parse_task(raw: str, today: date) -> Parsed:
                 break
 
     if p.due_date is None and (m := RX_WEEKDAY.search(text)):
-        p.due_date = next_weekday(today, WEEKDAYS[m.group(1).lower()])
+        p.due_date = next_weekday(today, WEEKDAYS[(m.group("wd") or m.group("en")).lower()])
+        text = _cut(text, m)
+
+    if p.due_time is None and (m := RX_TIME_V.search(text)) and (clock := _clock(m)):
+        p.due_time = clock
         text = _cut(text, m)
 
     if p.recur and p.due_date is None:
