@@ -9,6 +9,7 @@ from .config import Settings
 from .db import Store
 from .fmt import WEEKDAYS_SHORT, duration, task_meta
 from .parse import parse_task
+from . import todoist
 
 LABELS = {"gemini": "Gemini", "claude": "Claude", "openai": "ChatGPT"}
 KEY_HELP = {
@@ -176,6 +177,10 @@ async def ask(settings: Settings, store: Store, user_id: int, message: str) -> d
     history = await store.ai_history(user_id, 12)
     msgs = [{"role": h["role"], "content": h["content"]} for h in history]
     msgs.append({"role": "user", "content": message})
+    try:
+        await todoist.sync(store, user_id)  # асистент має бачити і задачі з Todoist
+    except todoist.TodoistError:
+        pass
     system = SYSTEM.format(context=await build_context(store, user_id))
 
     reply = None
@@ -192,7 +197,7 @@ async def ask(settings: Settings, store: Store, user_id: int, message: str) -> d
 
     added = []
     for line in RX_ADD.findall(reply):
-        added.append(await store.add_task(user_id, parse_task(line, store.today())))
+        added.append(await todoist.add(store, user_id, parse_task(line, store.today())))
     visible = RX_ADD.sub("", reply).strip() or "Готово."
 
     await store.ai_remember(user_id, "user", message)

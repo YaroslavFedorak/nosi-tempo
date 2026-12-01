@@ -30,6 +30,12 @@ The bot speaks Ukrainian.
 - Manual entries: `/log 45m code review #work`, `/log 1:30 design`.
 - `/report`: the week's time by project, by day and by task.
 
+**Todoist (optional)**
+- `/todoist` connects a user's own Todoist API token (stored encrypted). Open Todoist tasks
+  show up in Today, Inbox, Upcoming and projects; the Todoist Inbox maps to the bot's Inbox.
+- Two-way: done, reopen, date, priority, rename, delete and new tasks in the bot go to Todoist
+  first. Lists refresh from Todoist at most every 30 s, plus a background sync every 5 min.
+
 **Assistant (optional)**
 - Each user connects their own API key right in the chat: Gemini, Claude or any
   OpenAI-compatible model. The bot offers it once after `/start`; the user can skip it,

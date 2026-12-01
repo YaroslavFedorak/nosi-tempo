@@ -19,7 +19,8 @@ def duration(seconds: int) -> str:
         return f"{hours} год"
     if minutes:
         return f"{minutes} хв"
-    return "<1 хв"
+    # без «<»: текст іде в Telegram як HTML, і «<1» ламав повідомлення
+    return "менше 1 хв" if seconds else "0 хв"
 
 
 def clock(seconds: int) -> str:
@@ -60,6 +61,8 @@ def task_meta(task: dict, today: date) -> str:
         bits.append(f"#{task['project']}")
     if task.get("recur"):
         bits.append(recur_label(task["recur"]))
+    elif task.get("todoist_repeat"):
+        bits.append(task["todoist_repeat"])
     if task.get("tracked"):
         bits.append(duration(task["tracked"]))
     return ", ".join(bits)

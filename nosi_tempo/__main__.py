@@ -8,6 +8,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
 from . import bot as chat
+from . import todoist
 from .config import load_settings
 from .db import Store
 
@@ -41,7 +42,7 @@ async def main() -> None:
     store = Store(settings.db_path, settings.tz, settings.secret_key)
     await store.open()
     bot = Bot(settings.bot_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    reminders: asyncio.Task | None = None
+    background: list[asyncio.Task] = []
 
     # усе після store.open() — всередині try: інакше при помилці потік aiosqlite
     # не закривається і процес висить «живим», але нічого не робить
@@ -49,12 +50,13 @@ async def main() -> None:
         await wait_for_telegram(bot)
         dp = Dispatcher(settings=settings, store=store)
         await chat.setup(bot, dp, store)
-        reminders = asyncio.create_task(chat.reminders(bot, store))
+        background.append(asyncio.create_task(chat.reminders(bot, store)))
+        background.append(asyncio.create_task(todoist.loop(store)))
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot)
     finally:
-        if reminders:
-            reminders.cancel()
+        for task in background:
+            task.cancel()
         await store.close()
         await bot.session.close()
 

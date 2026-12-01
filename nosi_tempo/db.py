@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS projects (
     user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name       TEXT NOT NULL,
     archived   INTEGER NOT NULL DEFAULT 0,
+    todoist_id TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS projects_user ON projects(user_id);
@@ -52,9 +53,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     recur      TEXT,
     reminded   INTEGER NOT NULL DEFAULT 0,
     done_at    INTEGER,
+    todoist_id     TEXT,
+    todoist_repeat TEXT,
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tasks_open ON tasks(user_id, done_at, due_date);
+
+CREATE TABLE IF NOT EXISTS todoist (
+    user_id    INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    secret     BLOB NOT NULL,
+    created_at INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS entries (
     id         INTEGER PRIMARY KEY,
@@ -79,7 +88,7 @@ CREATE TABLE IF NOT EXISTS ai_messages (
 
 TASK_COLUMNS = """
     t.id, t.title, t.notes, t.priority, t.due_date, t.due_time, t.recur, t.done_at,
-    t.project_id, p.name AS project,
+    t.project_id, p.name AS project, t.todoist_id, t.todoist_repeat,
     COALESCE((SELECT SUM(COALESCE(e.stopped_at, :now) - e.started_at)
               FROM entries e WHERE e.task_id = t.id), 0) AS tracked
 """
@@ -88,7 +97,7 @@ ENTRY_COLUMNS = """
     e.id, e.title, e.started_at, e.stopped_at, e.task_id, e.project_id, p.name AS project
 """
 
-EDITABLE = {"title", "notes", "priority", "due_date", "due_time", "recur", "project_id"}
+EDITABLE = {"title", "notes", "priority", "due_date", "due_time", "recur", "project_id", "todoist_repeat"}
 
 
 def now() -> int:
@@ -109,10 +118,18 @@ class Store:
         self.db = await aiosqlite.connect(self.path)
         self.db.row_factory = aiosqlite.Row
         await self.db.executescript(SCHEMA)
-        columns = {r["name"] for r in await self._all("PRAGMA table_info(users)")}
-        if "ai_offered" not in columns:
-            await self.db.execute("ALTER TABLE users ADD COLUMN ai_offered INTEGER NOT NULL DEFAULT 0")
+        await self._add_column("users", "ai_offered", "INTEGER NOT NULL DEFAULT 0")
+        await self._add_column("projects", "todoist_id", "TEXT")
+        await self._add_column("tasks", "todoist_id", "TEXT")
+        await self._add_column("tasks", "todoist_repeat", "TEXT")
+        await self.db.execute("CREATE INDEX IF NOT EXISTS tasks_todoist ON tasks(user_id, todoist_id)")
         await self.db.commit()
+
+    async def _add_column(self, table: str, column: str, ddl: str) -> None:
+        # старі бази створені без нових колонок, а CREATE TABLE IF NOT EXISTS їх не додає
+        columns = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
+        if column not in columns:
+            await self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
 
     async def close(self) -> None:
         if self.db:
@@ -192,6 +209,113 @@ class Store:
         if await self.ai_provider(user_id) == provider:
             rest = await self.ai_key_providers(user_id)
             await self.set_ai_provider(user_id, rest[0] if rest else None)
+
+
+    async def todoist_token(self, user_id: int) -> str | None:
+        row = await self._one("SELECT secret FROM todoist WHERE user_id = ?", (user_id,))
+        if not row:
+            return None
+        try:
+            return self.fernet.decrypt(row["secret"]).decode()
+        except InvalidToken:
+            return None
+
+    async def set_todoist_token(self, user_id: int, token: str) -> None:
+        await self._run(
+            "INSERT INTO todoist (user_id, secret, created_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, created_at = excluded.created_at",
+            (user_id, self.fernet.encrypt(token.encode()), now()),
+        )
+
+    async def delete_todoist(self, user_id: int) -> None:
+        # відкриті задачі з Todoist прибираємо, щоб при повторному підключенні не було дублів;
+        # виконані лишаються як історія, а записаний час не губиться (entries.task_id -> NULL)
+        await self.db.execute("DELETE FROM todoist WHERE user_id = ?", (user_id,))
+        await self.db.execute(
+            "DELETE FROM tasks WHERE user_id = ? AND todoist_id IS NOT NULL AND done_at IS NULL", (user_id,)
+        )
+        await self.db.execute(
+            "UPDATE tasks SET todoist_id = NULL, todoist_repeat = NULL WHERE user_id = ?", (user_id,)
+        )
+        await self.db.execute("UPDATE projects SET todoist_id = NULL WHERE user_id = ?", (user_id,))
+        await self.db.commit()
+
+    async def todoist_users(self) -> list[int]:
+        return [r["user_id"] for r in await self._all("SELECT user_id FROM todoist")]
+
+    async def project_todoist_id(self, project_id: int) -> str | None:
+        row = await self._one("SELECT todoist_id FROM projects WHERE id = ?", (project_id,))
+        return row["todoist_id"] if row else None
+
+    async def set_project_todoist_id(self, project_id: int, todoist_id: str) -> None:
+        await self._run("UPDATE projects SET todoist_id = ? WHERE id = ?", (todoist_id, project_id))
+
+    async def link_task(self, task_id: int, remote: dict) -> None:
+        # після створення в Todoist беремо його дату: для повторів він сам рахує найближчу
+        await self._run(
+            "UPDATE tasks SET todoist_id = ?, todoist_repeat = ?, recur = NULL, due_date = ?, due_time = ? "
+            "WHERE id = ?",
+            (remote["todoist_id"], remote["repeat"], remote["due_date"], remote["due_time"], task_id),
+        )
+
+    async def apply_todoist(self, user_id: int, projects: list[dict], tasks: list[dict]) -> None:
+        """Підтягує стан Todoist: projects — {todoist_id, name, inbox}, tasks — уже в локальному форматі."""
+        stamp = now()
+        local = await self._all("SELECT id, name, todoist_id FROM projects WHERE user_id = ?", (user_id,))
+        by_tid = {p["todoist_id"]: p for p in local if p["todoist_id"]}
+        by_name = {p["name"].casefold(): p for p in local if not p["todoist_id"]}
+        pmap: dict[str, int | None] = {}
+        for p in projects:
+            if p["inbox"]:
+                pmap[p["todoist_id"]] = None  # Вхідні Todoist = задачі без проєкту
+                continue
+            row = by_tid.get(p["todoist_id"]) or by_name.pop(p["name"].casefold(), None)
+            if row:
+                await self.db.execute(
+                    "UPDATE projects SET name = ?, todoist_id = ?, archived = 0 WHERE id = ?",
+                    (p["name"][:60], p["todoist_id"], row["id"]),
+                )
+                pmap[p["todoist_id"]] = row["id"]
+            else:
+                cur = await self.db.execute(
+                    "INSERT INTO projects (user_id, name, todoist_id, created_at) VALUES (?, ?, ?, ?)",
+                    (user_id, p["name"][:60], p["todoist_id"], stamp),
+                )
+                pmap[p["todoist_id"]] = cur.lastrowid
+
+        existing = {
+            r["todoist_id"]: r
+            for r in await self._all(
+                "SELECT id, todoist_id, due_date, due_time FROM tasks WHERE user_id = ? AND todoist_id IS NOT NULL",
+                (user_id,),
+            )
+        }
+        for t in tasks:
+            values = (
+                t["title"][:300], t["notes"], t["priority"], t["due_date"], t["due_time"],
+                pmap.get(t["project_tid"]), t["repeat"],
+            )
+            row = existing.pop(t["todoist_id"], None)
+            if row:
+                moved = (row["due_date"], row["due_time"]) != (t["due_date"], t["due_time"])
+                await self.db.execute(
+                    "UPDATE tasks SET title = ?, notes = ?, priority = ?, due_date = ?, due_time = ?, "
+                    "project_id = ?, todoist_repeat = ?, recur = NULL, done_at = NULL, "
+                    "reminded = CASE WHEN ? THEN 0 ELSE reminded END WHERE id = ?",
+                    (*values, moved, row["id"]),
+                )
+            else:
+                await self.db.execute(
+                    "INSERT INTO tasks (user_id, title, notes, priority, due_date, due_time, project_id, "
+                    "todoist_repeat, todoist_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (user_id, *values, t["todoist_id"], stamp),
+                )
+        # чого вже немає серед активних у Todoist — виконано або видалено там
+        for row in existing.values():
+            await self.db.execute(
+                "UPDATE tasks SET done_at = ? WHERE id = ? AND done_at IS NULL", (stamp, row["id"])
+            )
+        await self.db.commit()
 
 
     async def projects(self, user_id: int) -> list[dict]:

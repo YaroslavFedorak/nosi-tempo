@@ -23,7 +23,7 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from . import ai, fmt
+from . import ai, fmt, todoist
 from .config import Settings
 from .db import Store, now
 from .parse import RX_PROJECT, parse_duration, parse_task, recur_label
@@ -49,6 +49,9 @@ HELP = """<b>Nosi Tempo</b> — задачі й облік часу.
 /stop — зупинити
 /log 45m назва #проєкт — дописати час вручну
 /report — звіт за тиждень
+
+<b>Todoist</b>
+/todoist — підключити: задачі синхронізуються в обидва боки
 """
 
 HELP_AI_ON = """
@@ -106,12 +109,20 @@ class AiCb(CallbackData, prefix="ai"):
     provider: str = ""
 
 
+class TodoistCb(CallbackData, prefix="td"):
+    action: str
+
+
 class Rename(StatesGroup):
     title = State()
 
 
 class AddKey(StatesGroup):
     key = State()
+
+
+class AddTodoist(StatesGroup):
+    token = State()
 
 
 async def has_ai(store: Store, uid: int) -> bool:
@@ -143,6 +154,11 @@ def short(text: str, n: int = 30) -> str:
 
 
 async def render_list(store: Store, uid: int, view: str, pid: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    warning = ""
+    try:
+        await todoist.sync(store, uid)
+    except todoist.TodoistError as exc:
+        warning = f"\n\n<i>{escape(str(exc))} Показую те, що було збережено раніше.</i>"
     tasks = await store.tasks(uid, view, pid or None)
     today = store.today()
     title = VIEW_TITLES.get(view, "")
@@ -161,6 +177,7 @@ async def render_list(store: Store, uid: int, view: str, pid: int = 0) -> tuple[
         lines = [fmt.task_line(t, today, i + 1) for i, t in enumerate(tasks[:30])]
         more = f"\n\n…і ще {len(tasks) - 30}" if len(tasks) > 30 else ""
         text = f"<b>{escape(title)}</b>  {len(tasks)}\n\n" + "\n".join(lines) + more
+    text += warning
 
     rows: list[list[tuple[str, CallbackData]]] = []
     for i, t in enumerate(tasks[:15]):
@@ -182,12 +199,16 @@ def task_card(task: dict, today: date, view: str) -> tuple[str, InlineKeyboardMa
         lines.append(f"Коли: {due}")
     if task["recur"]:
         lines.append(f"Повтор: {recur_label(task['recur'])}")
+    elif task.get("todoist_repeat"):
+        lines.append(f"Повтор: {escape(task['todoist_repeat'])}")
     lines.append(f"Проєкт: {'#' + escape(task['project']) if task['project'] else 'Вхідні'}")
     lines.append(f"Пріоритет: {task['priority']}")
     if task["tracked"]:
         lines.append(f"Витрачено: {fmt.duration(task['tracked'])}")
     if task["notes"]:
         lines.append(f"\n{escape(task['notes'])}")
+    if task.get("todoist_id"):
+        lines.append("<i>Синхронізовано з Todoist</i>")
     if task["done_at"]:
         lines.append("\nВиконано.")
 
@@ -331,18 +352,30 @@ async def on_task_cb(cq: CallbackQuery, callback_data: TaskCb, store: Store, sta
         await cq.answer("Задачу вже видалено.", show_alert=True)
         return
 
+    try:
+        await handle_task_action(cq, callback_data, store, state, task)
+    except todoist.TodoistError as exc:
+        # у Todoist зміну не записано — у боті теж нічого не міняємо
+        await cq.answer(str(exc), show_alert=True)
+
+
+async def handle_task_action(
+    cq: CallbackQuery, callback_data: TaskCb, store: Store, state: FSMContext, task: dict
+) -> None:
+    uid, tid, action, view = cq.from_user.id, callback_data.id, callback_data.action, callback_data.view
     today = store.today()
     note = None
     if action in ("done", "ldone"):
-        task = await store.complete_task(uid, tid)
-        note = f"Наступного разу: {fmt.day(task['due_date'], today)}" if task["recur"] else "Готово"
+        task = await todoist.complete(store, uid, task)
+        repeats = task["recur"] or task["todoist_repeat"]
+        note = f"Наступного разу: {fmt.day(task['due_date'], today)}" if repeats and task["due_date"] else "Готово"
         if action == "ldone":
             text, kb = await render_list(store, uid, view, int(callback_data.arg or 0))
             await edit_or_send(cq, text, kb)
             await cq.answer(note)
             return
     elif action == "undo":
-        task = await store.reopen_task(uid, tid)
+        task = await todoist.reopen(store, uid, task)
     elif action == "go":
         await store.start(uid, task_id=tid)
         text, kb = await render_timer(store, uid)
@@ -355,11 +388,11 @@ async def on_task_cb(cq: CallbackQuery, callback_data: TaskCb, store: Store, sta
         fields: dict[str, Any] = {"due_date": due}
         if due is None:
             fields.update(due_time=None, recur=None)
-        task = await store.update_task(uid, tid, **fields)
+        task = await todoist.update(store, uid, task, **fields)
     elif action == "pri":
-        task = await store.update_task(uid, tid, priority=int(callback_data.arg))
+        task = await todoist.update(store, uid, task, priority=int(callback_data.arg))
     elif action == "del":
-        await store.delete_task(uid, tid)
+        await todoist.delete(store, uid, task)
         text, kb = await render_list(store, uid, view if view in VIEW_TITLES else "today")
         await edit_or_send(cq, text, kb)
         await cq.answer("Видалено")
@@ -380,7 +413,15 @@ async def on_task_cb(cq: CallbackQuery, callback_data: TaskCb, store: Store, sta
 async def on_rename(message: Message, state: FSMContext, store: Store) -> None:
     data = await state.get_data()
     await state.clear()
-    task = await store.update_task(message.from_user.id, data["task_id"], title=message.text.strip()[:300])
+    uid = message.from_user.id
+    task = await store.task(uid, data["task_id"])
+    if not task:
+        return
+    try:
+        task = await todoist.update(store, uid, task, title=message.text.strip()[:300])
+    except todoist.TodoistError as exc:
+        await message.answer(escape(str(exc)))
+        return
     if task:
         text, kb = task_card(task, store.today(), "today")
         await message.answer(text, reply_markup=kb)
@@ -593,6 +634,107 @@ async def answer_ai(message: Message, question: str, settings: Settings, store: 
         await message.answer(chunk)
 
 
+async def render_todoist(store: Store, uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    if not await store.todoist_token(uid):
+        text = (
+            "<b>Todoist</b> не підключено.\n\n"
+            "Після підключення задачі з Todoist зʼявляться в «Сьогодні», «Вхідні», «Наступні» і в проєктах, "
+            "а все, що ти робиш тут (готово, дата, пріоритет, нова задача), піде назад у Todoist."
+        )
+        return text, ikb([[("Підключити Todoist", TodoistCb(action="add"))]])
+    try:
+        await todoist.sync(store, uid)
+        status = "Синхронізація працює."
+    except todoist.TodoistError as exc:
+        status = escape(str(exc))
+    open_count = len([t for t in await store.tasks(uid, "all") if t["todoist_id"]])
+    text = f"<b>Todoist</b> підключено. Відкритих задач з Todoist: {open_count}.\n{status}"
+    return text, ikb(
+        [[("Оновити зараз", TodoistCb(action="sync"))], [("Відключити Todoist", TodoistCb(action="del"))]]
+    )
+
+
+@router.message(Command("todoist"))
+async def on_todoist(message: Message, state: FSMContext, store: Store) -> None:
+    await state.clear()
+    log.info("todoist: user %s opened /todoist", message.from_user.id)
+    text, kb = await render_todoist(store, message.from_user.id)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(TodoistCb.filter())
+async def on_todoist_cb(cq: CallbackQuery, callback_data: TodoistCb, state: FSMContext, store: Store) -> None:
+    uid, action = cq.from_user.id, callback_data.action
+    log.info("todoist: user %s pressed %s", uid, action)
+    note = None
+    if action == "add":
+        await state.set_state(AddTodoist.token)
+        await edit_or_send(
+            cq,
+            "<b>Підключення Todoist</b>\n\n"
+            f"1. Відкрий {todoist.TOKEN_URL}\n"
+            "   (Налаштування → Інтеграції → Для розробників).\n"
+            "2. Скопіюй «Токен API» і надішли його сюди одним повідомленням.\n\n"
+            "Повідомлення з токеном я одразу видалю з чату, а сам токен зберігаю зашифрованим.",
+            ikb([[("Скасувати", TodoistCb(action="cancel"))]]),
+        )
+        await cq.answer()
+        return
+    if action == "cancel":
+        await state.clear()
+    elif action == "sync":
+        todoist.forget(uid)
+        note = "Оновлено"
+    elif action == "del":
+        await store.delete_todoist(uid)
+        todoist.forget(uid)
+        note = "Todoist відключено"
+    text, kb = await render_todoist(store, uid)
+    await edit_or_send(cq, text, kb)
+    await cq.answer(note)
+
+
+@router.message(AddTodoist.token, F.text, ~F.text.in_(MENU_BUTTONS), ~F.text.startswith("/"))
+async def on_todoist_token(message: Message, state: FSMContext, settings: Settings, store: Store) -> None:
+    token = message.text.strip()
+    if len(token) < 30 or any(c.isspace() for c in token):
+        log.info("todoist: user %s sent text that is not a token (len %s), treating as a task", message.from_user.id, len(token))
+        # схоже на звичайне повідомлення: виходимо з режиму токена і обробляємо його як завжди
+        await state.clear()
+        await on_text(message, settings, store)
+        return
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
+    await message.bot.send_chat_action(message.chat.id, "typing")
+    ok = await todoist.check_token(token)
+    log.info("todoist: token check for user %s -> %s", message.from_user.id, ok)
+    if ok is False:
+        await message.answer("Todoist не прийняв цей токен. Перевір його і надішли ще раз.")
+        return
+    if ok is None:
+        await message.answer("Не вдалося достукатися до Todoist. Спробуй надіслати токен трохи згодом.")
+        return
+    await state.clear()
+    uid = message.from_user.id
+    await store.set_todoist_token(uid, token)
+    todoist.forget(uid)
+    try:
+        await todoist.sync(store, uid)
+    except todoist.TodoistError as exc:
+        await message.answer(f"Токен збережено, але перша синхронізація не вдалася: {escape(str(exc))}")
+        return
+    count = len([t for t in await store.tasks(uid, "all") if t["todoist_id"]])
+    log.info("todoist: user %s connected, %s open tasks synced", uid, count)
+    await message.answer(
+        f"Готово, Todoist підключено. Підтягнув відкритих задач: {count}.\n\n"
+        "Тепер вони є в «Сьогодні», «Вхідні» і «Наступні», а нові задачі з бота теж ідуть у Todoist."
+    )
+    text, kb = await render_list(store, uid, "today")
+    await message.answer(text, reply_markup=kb)
+
+
 # має бути останнім хендлером: ловить будь-який текст як нову задачу
 
 
@@ -602,7 +744,7 @@ async def on_text(message: Message, settings: Settings, store: Store) -> None:
     if text.startswith("?") and await has_ai(store, message.from_user.id):
         await answer_ai(message, text.lstrip("? ").strip() or text, settings, store)
         return
-    task = await store.add_task(message.from_user.id, parse_task(text, store.today()))
+    task = await todoist.add(store, message.from_user.id, parse_task(text, store.today()))
     card, kb = task_card(task, store.today(), "today")
     await message.answer("Додано\n\n" + card, reply_markup=kb)
 
@@ -646,6 +788,7 @@ async def setup(bot: Bot, dp: Dispatcher, store: Store) -> None:
             BotCommand(command="log", description="Дописати час: /log 45m назва"),
             BotCommand(command="report", description="Звіт за тиждень"),
             BotCommand(command="ai", description="Асистент: підключити або налаштувати"),
+            BotCommand(command="todoist", description="Синхронізація з Todoist"),
             BotCommand(command="help", description="Як користуватися"),
         ]
     )
