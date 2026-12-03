@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tempo_parse import RX_PRIORITY, next_due, parse_duration, parse_task, recur_label  # noqa: E402
+from tempo_parse import RX_PRIORITY, next_due, parse_duration, parse_task  # noqa: E402
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
@@ -55,8 +55,58 @@ SELECT t.id, t.title, t.priority, t.due_date, t.due_time, t.recur, t.done_at, p.
 FROM tasks t LEFT JOIN projects p ON p.id = t.project_id
 """
 
-MONTHS = ["січ", "лют", "бер", "квіт", "трав", "черв", "лип", "серп", "вер", "жовт", "лист", "груд"]
-WD = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+
+MSG = {
+    "en": {
+        "task_missing": "No task #{id}.", "h_m": "{h} h {m} min", "h": "{h} h", "m": "{m} min", "lt1": "under 1 min",
+        "zero": "0 min", "yesterday": "yesterday", "today": "today", "tomorrow": "tomorrow", "overdue": "overdue: ",
+        "added": "Added: ", "empty": "Nothing here.", "moved": "Moved: ", "completed": "Done: ", "reopened": "Reopened: ",
+        "nothing_to_edit": "Nothing to change: give a date, time, #project, !priority or --rename.",
+        "updated": "Updated: ", "deleted": "Deleted: ", "need_title": "Give a title or --task ID.",
+        "started": "Timer started: {title}", "stopped_prev": "Stopped “{title}” ({d}).", "no_timer": "No timer running.",
+        "stopped": "Stopped “{title}”: {d}.", "running": "Timer running: {title}{proj}, {d}.",
+        "no_duration": "No duration found. Example: log 45m code review #work", "untitled": "Untitled",
+        "logged": "Logged {d}: {title}", "no_project": "no project", "report": "Report for {n} days: {d}",
+        "projects": "Projects:", "days": "Days:", "tasks": "Tasks:", "no_projects": "No projects yet.",
+        "v_today": "Today (with overdue)", "v_upcoming": "Next {n} days", "v_inbox": "Inbox", "v_all": "All open",
+        "v_done": "Done in the last {n} days",
+        "r_daily": "daily", "r_weekdays": "weekdays", "r_weekly": "weekly", "r_monthly": "monthly", "r_every": "every {n} days",
+    },
+    "uk": {
+        "task_missing": "Задачі #{id} немає.", "h_m": "{h} год {m} хв", "h": "{h} год", "m": "{m} хв", "lt1": "менше 1 хв",
+        "zero": "0 хв", "yesterday": "вчора", "today": "сьогодні", "tomorrow": "завтра", "overdue": "прострочено: ",
+        "added": "Додано: ", "empty": "Порожньо.", "moved": "Перенесено: ", "completed": "Виконано: ",
+        "reopened": "Відкрито знову: ",
+        "nothing_to_edit": "Нічого змінювати: дай дату, час, #проєкт, !пріоритет або --rename.",
+        "updated": "Оновлено: ", "deleted": "Видалено: ", "need_title": "Потрібна назва або --task ID.",
+        "started": "Таймер пішов: {title}", "stopped_prev": "Зупинено «{title}» ({d}).", "no_timer": "Таймер не запущено.",
+        "stopped": "Зупинено «{title}»: {d}.", "running": "Іде таймер: {title}{proj}, {d}.",
+        "no_duration": "Не бачу тривалості. Приклад: log 45m рев'ю коду #робота", "untitled": "Без назви",
+        "logged": "Записано {d}: {title}", "no_project": "без проєкту", "report": "Звіт за {n} дн.: {d}",
+        "projects": "Проєкти:", "days": "Дні:", "tasks": "Задачі:", "no_projects": "Проєктів ще немає.",
+        "v_today": "Сьогодні (з простроченими)", "v_upcoming": "Наступні {n} дн.", "v_inbox": "Вхідні",
+        "v_all": "Усі відкриті", "v_done": "Виконані за {n} дн.",
+        "r_daily": "щодня", "r_weekdays": "по буднях", "r_weekly": "щотижня", "r_monthly": "щомісяця", "r_every": "кожні {n} дн.",
+    },
+}
+MONTHS = {
+    "en": ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
+    "uk": ["січ", "лют", "бер", "квіт", "трав", "черв", "лип", "серп", "вер", "жовт", "лист", "груд"],
+}
+WD = {"en": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], "uk": ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]}
+LANG = os.environ.get("NOSI_TEMPO_LANG") if os.environ.get("NOSI_TEMPO_LANG") in MSG else "en"
+
+
+def L(key: str, **kw) -> str:
+    return MSG[LANG][key].format(**kw) if kw else MSG[LANG][key]
+
+
+def recur_label(recur: str | None) -> str:
+    if not recur:
+        return ""
+    if recur.startswith("every:"):
+        return L("r_every", n=recur.split(":", 1)[1])
+    return L("r_" + recur)
 
 
 class Fail(Exception):
@@ -94,7 +144,7 @@ def project_id(db: sqlite3.Connection, name: str | None) -> int | None:
 def get_task(db: sqlite3.Connection, task_id: int) -> dict:
     row = db.execute(TASK_SQL + " WHERE t.id = :id", {"id": task_id, "now": now()}).fetchone()
     if not row:
-        raise Fail(f"Задачі #{task_id} немає.")
+        raise Fail(L("task_missing", id=task_id))
     return dict(row)
 
 
@@ -112,18 +162,18 @@ def dur(seconds: int) -> str:
     seconds = max(0, int(seconds))
     h, m = seconds // 3600, seconds % 3600 // 60
     if h and m:
-        return f"{h} год {m} хв"
+        return L("h_m", h=h, m=m)
     if h:
-        return f"{h} год"
-    return f"{m} хв" if m else ("менше 1 хв" if seconds else "0 хв")
+        return L("h", h=h)
+    return L("m", m=m) if m else (L("lt1") if seconds else L("zero"))
 
 
 def day_label(iso: str) -> str:
     d = date.fromisoformat(iso)
     delta = (d - today()).days
     if delta in (-1, 0, 1):
-        return {-1: "вчора", 0: "сьогодні", 1: "завтра"}[delta]
-    label = f"{WD[d.weekday()]}, {d.day} {MONTHS[d.month - 1]}"
+        return L({-1: "yesterday", 0: "today", 1: "tomorrow"}[delta])
+    label = f"{WD[LANG][d.weekday()]}, {d.day} {MONTHS[LANG][d.month - 1]}"
     return label + (f" {d.year}" if d.year != today().year else "")
 
 
@@ -133,7 +183,7 @@ def task_line(t: dict) -> str:
     if t["due_date"]:
         due = day_label(t["due_date"]) + (f" {t['due_time']}" if t["due_time"] else "")
         if t["due_date"] < today().isoformat() and not t["done_at"]:
-            due = "прострочено: " + due
+            due = L("overdue") + due
         bits.append(due)
     if t["project"]:
         bits.append("#" + t["project"])
@@ -156,7 +206,7 @@ def cmd_add(db, a):
          p.due_date.isoformat() if p.due_date else None, p.due_time, p.recur, now()),
     ).lastrowid
     t = get_task(db, tid)
-    return t, "Додано: " + task_line(t)
+    return t, L("added") + task_line(t)
 
 
 def cmd_list(db, a):
@@ -178,10 +228,9 @@ def cmd_list(db, a):
         params["project"] = a.project.lstrip("#")
         where += " AND p.name = :project COLLATE NOCASE"
     rows = [dict(r) for r in db.execute(f"{TASK_SQL} WHERE {where} ORDER BY {order} LIMIT 300", params)]
-    titles = {"today": "Сьогодні (з простроченими)", "upcoming": f"Наступні {a.days} дн.",
-              "inbox": "Вхідні", "all": "Усі відкриті", "done": f"Виконані за {a.days} дн."}
-    head = titles[view] + (f" · #{params['project']}" if a.project else "")
-    body = "\n".join(task_line(t) for t in rows) or "Порожньо."
+    head = L("v_" + view, n=a.days) if view in ("upcoming", "done") else L("v_" + view)
+    head += f" · #{params['project']}" if a.project else ""
+    body = "\n".join(task_line(t) for t in rows) or L("empty")
     return rows, f"{head}\n{body}"
 
 
@@ -202,21 +251,21 @@ def cmd_done(db, a):
         if r and r["task_id"] == tid and not t["recur"]:
             db.execute("UPDATE entries SET stopped_at = ? WHERE id = ?", (now(), r["id"]))
         out.append(get_task(db, tid))
-    lines = [("Перенесено: " if t["recur"] else "Виконано: ") + task_line(t) for t in out]
+    lines = [L("moved" if t["recur"] else "completed") + task_line(t) for t in out]
     return out, "\n".join(lines)
 
 
 def cmd_reopen(db, a):
     db.execute("UPDATE tasks SET done_at = NULL WHERE id = ?", (a.id,))
     t = get_task(db, a.id)
-    return t, "Відкрито знову: " + task_line(t)
+    return t, L("reopened") + task_line(t)
 
 
 def cmd_edit(db, a):
     t = get_task(db, a.id)
     fields: dict = {}
     if a.text:
-        # той самий парсер: «завтра о 9 #робота !2» оновлює лише те, що в ньому є
+        # the same parser: "tomorrow at 9 #work p2" updates only what it mentions
         raw = " ".join(a.text)
         p = parse_task(raw, today())
         if p.due_date:
@@ -236,17 +285,17 @@ def cmd_edit(db, a):
     if a.inbox:
         fields["project_id"] = None
     if not fields:
-        raise Fail("Нічого змінювати: дай дату, час, #проєкт, !пріоритет або --rename.")
+        raise Fail(L("nothing_to_edit"))
     cols = ", ".join(f"{k} = ?" for k in fields)
     db.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*fields.values(), t["id"]))
     t = get_task(db, a.id)
-    return t, "Оновлено: " + task_line(t)
+    return t, L("updated") + task_line(t)
 
 
 def cmd_delete(db, a):
     t = get_task(db, a.id)
     db.execute("DELETE FROM tasks WHERE id = ?", (a.id,))
-    return t, f"Видалено: [{t['id']}] {t['title']}"
+    return t, L("deleted") + f"[{t['id']}] {t['title']}"
 
 
 def _stop(db, stamp: int | None = None) -> dict | None:
@@ -266,41 +315,41 @@ def cmd_start(db, a):
     else:
         p = parse_task(" ".join(a.text), today()) if a.text else None
         if not p or not p.title:
-            raise Fail("Потрібна назва або --task ID.")
+            raise Fail(L("need_title"))
         title, tid, pid = p.title, None, project_id(db, p.project)
     db.execute(
         "INSERT INTO entries(task_id, project_id, title, started_at) VALUES (?, ?, ?, ?)",
         (tid, pid, title, now()),
     )
     r = running(db)
-    msg = f"Таймер пішов: {title}" + (f" #{r['project']}" if r["project"] else "")
+    msg = L("started", title=title) + (f" #{r['project']}" if r["project"] else "")
     if prev:
-        msg = f"Зупинено «{prev['title']}» ({dur(prev['stopped_at'] - prev['started_at'])}).\n" + msg
+        msg = L("stopped_prev", title=prev["title"], d=dur(prev["stopped_at"] - prev["started_at"])) + "\n" + msg
     return r, msg
 
 
 def cmd_stop(db, a):
     r = _stop(db)
     if not r:
-        return None, "Таймер не запущено."
-    return r, f"Зупинено «{r['title']}»: {dur(r['stopped_at'] - r['started_at'])}."
+        return None, L("no_timer")
+    return r, L("stopped", title=r["title"], d=dur(r["stopped_at"] - r["started_at"]))
 
 
 def cmd_status(db, a):
     r = running(db)
     if not r:
-        return None, "Таймер не запущено."
+        return None, L("no_timer")
     r["elapsed"] = now() - r["started_at"]
     proj = f" #{r['project']}" if r["project"] else ""
-    return r, f"Іде таймер: {r['title']}{proj}, {dur(r['elapsed'])}."
+    return r, L("running", title=r["title"], proj=proj, d=dur(r["elapsed"]))
 
 
 def cmd_log(db, a):
     secs, rest = parse_duration(" ".join(a.text))
     if secs <= 0:
-        raise Fail("Не бачу тривалості. Приклад: log 45m рев'ю коду #робота")
+        raise Fail(L("no_duration"))
     p = parse_task(rest, today()) if rest else None
-    title = (p.title if p else "") or "Без назви"
+    title = (p.title if p else "") or L("untitled")
     pid = project_id(db, p.project if p else None)
     tid = None
     if a.task:
@@ -314,7 +363,7 @@ def cmd_log(db, a):
         "INSERT INTO entries(task_id, project_id, title, started_at, stopped_at) VALUES (?, ?, ?, ?, ?)",
         (tid, pid, title, end - secs, end),
     )
-    return {"title": title, "seconds": secs}, f"Записано {dur(secs)}: {title}"
+    return {"title": title, "seconds": secs}, L("logged", d=dur(secs), title=title)
 
 
 def day_start(d: date) -> int:
@@ -326,10 +375,10 @@ def cmd_report(db, a):
     since, until = day_start(first), now()
     rows = db.execute(
         """SELECT e.title, e.started_at, COALESCE(e.stopped_at, :now) AS stopped_at,
-                  COALESCE(p.name, 'без проєкту') AS project
+                  COALESCE(p.name, :noproj) AS project
            FROM entries e LEFT JOIN projects p ON p.id = e.project_id
            WHERE COALESCE(e.stopped_at, :now) > :since AND e.started_at < :until""",
-        {"now": until, "since": since, "until": until},
+        {"now": until, "since": since, "until": until, "noproj": L("no_project")},
     ).fetchall()
     by_proj: dict[str, int] = {}
     by_task: dict[str, int] = {}
@@ -342,7 +391,7 @@ def cmd_report(db, a):
         total += e - s
         by_proj[r["project"]] = by_proj.get(r["project"], 0) + e - s
         by_task[r["title"]] = by_task.get(r["title"], 0) + e - s
-        # запис через північ ділиться між двома днями
+        # an entry crossing midnight is split between the two days
         d = datetime.fromtimestamp(s).date()
         while s < e:
             nxt = min(e, day_start(d + timedelta(days=1)))
@@ -355,13 +404,13 @@ def cmd_report(db, a):
     data = {"days": a.days, "total": total, "by_project": dict(ranked(by_proj)),
             "by_day": by_day, "by_task": dict(ranked(by_task)[:15])}
     top = max(by_day.values() or [0])
-    lines = [f"Звіт за {a.days} дн.: {dur(total)}", "", "Проєкти:"]
+    lines = [L("report", n=a.days, d=dur(total)), "", L("projects")]
     lines += [f"  #{k}: {dur(v)}" for k, v in ranked(by_proj)] or ["  —"]
-    lines += ["", "Дні:"]
+    lines += ["", L("days")]
     for k, v in by_day.items():
         bar = "█" * round(14 * v / top) if top else ""
         lines.append(f"  {day_label(k):<14} {bar} {dur(v) if v else ''}".rstrip())
-    lines += ["", "Задачі:"]
+    lines += ["", L("tasks")]
     lines += [f"  {k}: {dur(v)}" for k, v in ranked(by_task)[:15]] or ["  —"]
     return data, "\n".join(lines)
 
@@ -371,7 +420,7 @@ def cmd_projects(db, a):
         """SELECT p.name, COUNT(t.id) AS open_tasks FROM projects p
            LEFT JOIN tasks t ON t.project_id = p.id AND t.done_at IS NULL
            GROUP BY p.id ORDER BY p.name""")]
-    body = "\n".join(f"#{r['name']}: {r['open_tasks']}" for r in rows) or "Проєктів ще немає."
+    body = "\n".join(f"#{r['name']}: {r['open_tasks']}" for r in rows) or L("no_projects")
     return rows, body
 
 
@@ -386,6 +435,7 @@ def cmd_parse(db, a):
 def build() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="tempo", description="Nosi Tempo: tasks and time tracking")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--lang", choices=sorted(MSG), help="output language (default: $NOSI_TEMPO_LANG or en)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("add", help="add a task from natural language")
@@ -450,7 +500,9 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
         except AttributeError:
             pass
+    global LANG
     a = build().parse_args(argv)
+    LANG = a.lang or LANG
     db = connect()
     try:
         data, text = a.fn(db, a)

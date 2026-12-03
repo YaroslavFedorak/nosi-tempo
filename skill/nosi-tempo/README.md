@@ -7,7 +7,8 @@ read `SKILL.md`). Talk to your agent the way you'd write a sticky note:
 > review PR tomorrow at 10 #work p2
 > start a timer on the report · how much did I work this week?
 
-- Natural-language quick add in Ukrainian and English: dates, times, `#projects`, `!priorities`.
+- Natural-language quick add in English and Ukrainian: dates, times, `#projects`, `!priorities`.
+- Answers in English or Ukrainian (`--lang uk`).
 - Recurring tasks (`щодня`, `по буднях`, `every monday`, `every 3 days`): completing one moves
   it to the next date.
 - One-click timer, manual time logs (`45m`, `1:30`, `2 год`), weekly report by project, day and task.

@@ -23,50 +23,19 @@ from aiogram.types import (
     TelegramObject,
 )
 
-from . import ai, fmt, todoist
+from . import ai, fmt, i18n, todoist
 from .config import Settings
 from .db import Store, now
-from .parse import RX_PROJECT, parse_duration, parse_task, recur_label
+from .i18n import recur_label, t
+from .parse import RX_PROJECT, parse_duration, parse_task
 
 log = logging.getLogger(__name__)
 router = Router()
 
-BTN_TODAY, BTN_INBOX, BTN_NEXT = "Сьогодні", "Вхідні", "Наступні"
-BTN_TIMER, BTN_REPORT, BTN_PROJECTS = "Таймер", "Звіт", "Проєкти"
-MENU_BUTTONS = {BTN_TODAY, BTN_INBOX, BTN_NEXT, BTN_TIMER, BTN_REPORT, BTN_PROJECTS}
-VIEW_TITLES = {"today": "Сьогодні", "inbox": "Вхідні", "upcoming": "Наступні 14 днів", "project": ""}
-
-HELP = """<b>Nosi Tempo</b> — задачі й облік часу.
-
-<b>Додати задачу</b> — просто напиши її:
-<code>Подзвонити мамі завтра о 18:00 #дім !1</code>
-<code>Звіт щоп'ятниці #робота</code>
-<code>Спортзал кожні 2 дні</code>
-Дати: сьогодні, завтра, пт, 12.11, через 3 дні. Повтори: щодня, по буднях, щотижня, щомісяця.
-
-<b>Час</b>
-/go назва #проєкт — запустити таймер
-/stop — зупинити
-/log 45m назва #проєкт — дописати час вручну
-/report — звіт за тиждень
-
-<b>Todoist</b>
-/todoist — підключити: задачі синхронізуються в обидва боки
-"""
-
-HELP_AI_ON = """
-<b>Асистент</b> — повідомлення зі знаком питання на початку:
-<code>? що мені зробити першим сьогодні</code>
-/ai — моделі й ключі, /forget — очистити памʼять розмови"""
-
-HELP_AI_OFF = """
-/ai — підключити асистента зі своїм API-ключем"""
-
-OFFER = """Можна підключити асистента: він бачить твої задачі й час, підкаже, з чого почати, і сам розпише план.
-
-Для цього потрібен твій власний API-ключ. У Gemini він безкоштовний. Ключ зберігається зашифрованим і використовується лише для твоїх запитів.
-
-Не зараз — без проблем, підключити можна будь-коли командою /ai."""
+MENU = ("btn_today", "btn_inbox", "btn_next", "btn_timer", "btn_report", "btn_projects")
+MENU_BUTTONS = set().union(*(i18n.both(k) for k in MENU))
+VIEWS = {"today": "view_today", "inbox": "view_inbox", "upcoming": "view_upcoming", "project": ""}
+LANG_NAMES = {"uk": "Українська", "en": "English"}
 
 
 class Users(BaseMiddleware):
@@ -83,7 +52,8 @@ class Users(BaseMiddleware):
         user = getattr(event, "from_user", None)
         if user is None:
             return None
-        await self.store.ensure_user(user.id, user.full_name or "")
+        lang = await self.store.ensure_user(user.id, user.full_name or "", i18n.from_telegram(user.language_code))
+        i18n.use(lang)
         return await handler(event, data)
 
 
@@ -113,6 +83,10 @@ class TodoistCb(CallbackData, prefix="td"):
     action: str
 
 
+class LangCb(CallbackData, prefix="lg"):
+    lang: str
+
+
 class Rename(StatesGroup):
     title = State()
 
@@ -131,13 +105,13 @@ async def has_ai(store: Store, uid: int) -> bool:
 
 def main_kb(ai_on: bool) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_INBOX), KeyboardButton(text=BTN_NEXT)],
-        [KeyboardButton(text=BTN_TIMER), KeyboardButton(text=BTN_REPORT), KeyboardButton(text=BTN_PROJECTS)],
+        [KeyboardButton(text=t(k)) for k in MENU[:3]],
+        [KeyboardButton(text=t(k)) for k in MENU[3:]],
     ]
     return ReplyKeyboardMarkup(
         keyboard=rows,
         resize_keyboard=True,
-        input_field_placeholder="Нова задача або ? питання" if ai_on else "Нова задача",
+        input_field_placeholder=t("placeholder_ai") if ai_on else t("placeholder"),
     )
 
 
@@ -158,36 +132,32 @@ async def render_list(store: Store, uid: int, view: str, pid: int = 0) -> tuple[
     try:
         await todoist.sync(store, uid)
     except todoist.TodoistError as exc:
-        warning = f"\n\n<i>{escape(str(exc))} Показую те, що було збережено раніше.</i>"
+        warning = f"\n\n<i>{t('todoist_stale', err=escape(str(exc)))}</i>"
     tasks = await store.tasks(uid, view, pid or None)
     today = store.today()
-    title = VIEW_TITLES.get(view, "")
+    title = t(VIEWS[view]) if VIEWS.get(view) else ""
     if view == "project":
         projects = {p["id"]: p["name"] for p in await store.projects(uid)}
-        title = f"#{projects.get(pid, 'проєкт')}"
+        title = f"#{projects.get(pid, t('project_fallback'))}"
 
     if not tasks:
-        empty = {
-            "today": "На сьогодні нічого. Напиши задачу — і вона тут зʼявиться, якщо додати «сьогодні».",
-            "inbox": "Вхідні порожні. Будь-яке повідомлення без #проєкту потрапляє сюди.",
-            "upcoming": "На найближчі два тижні нічого не заплановано.",
-        }.get(view, "У проєкті немає відкритих задач.")
+        empty = t("empty_" + view) if view in ("today", "inbox", "upcoming") else t("empty_project")
         text = f"<b>{escape(title)}</b>\n\n{empty}"
     else:
-        lines = [fmt.task_line(t, today, i + 1) for i, t in enumerate(tasks[:30])]
-        more = f"\n\n…і ще {len(tasks) - 30}" if len(tasks) > 30 else ""
+        lines = [fmt.task_line(task, today, i + 1) for i, task in enumerate(tasks[:30])]
+        more = "\n\n" + t("and_more", n=len(tasks) - 30) if len(tasks) > 30 else ""
         text = f"<b>{escape(title)}</b>  {len(tasks)}\n\n" + "\n".join(lines) + more
     text += warning
 
     rows: list[list[tuple[str, CallbackData]]] = []
-    for i, t in enumerate(tasks[:15]):
+    for i, task in enumerate(tasks[:15]):
         rows.append(
             [
-                (f"{i + 1}. {short(t['title'], 26)}", TaskCb(action="open", id=t["id"], view=view)),
-                ("Готово", TaskCb(action="ldone", id=t["id"], view=view, arg=str(pid))),
+                (f"{i + 1}. {short(task['title'], 26)}", TaskCb(action="open", id=task["id"], view=view)),
+                (t("btn_done"), TaskCb(action="ldone", id=task["id"], view=view, arg=str(pid))),
             ]
         )
-    switch = [(name, ListCb(view=v)) for v, name in (("today", "Сьогодні"), ("inbox", "Вхідні"), ("upcoming", "Наступні")) if v != view]
+    switch = [(t(k), ListCb(view=v)) for v, k in (("today", "btn_today"), ("inbox", "btn_inbox"), ("upcoming", "btn_next")) if v != view]
     rows.append(switch)
     return text, ikb(rows)
 
@@ -195,35 +165,40 @@ async def render_list(store: Store, uid: int, view: str, pid: int = 0) -> tuple[
 def task_card(task: dict, today: date, view: str) -> tuple[str, InlineKeyboardMarkup]:
     lines = [f"<b>{escape(task['title'])}</b>"]
     if task["due_date"]:
-        due = fmt.day(task["due_date"], today) + (f" о {task['due_time']}" if task["due_time"] else "")
-        lines.append(f"Коли: {due}")
+        due = fmt.day(task["due_date"], today) + (t("card_at", time=task["due_time"]) if task["due_time"] else "")
+        lines.append(t("card_when", due=due))
     if task["recur"]:
-        lines.append(f"Повтор: {recur_label(task['recur'])}")
+        lines.append(t("card_repeat", r=recur_label(task["recur"])))
     elif task.get("todoist_repeat"):
-        lines.append(f"Повтор: {escape(task['todoist_repeat'])}")
-    lines.append(f"Проєкт: {'#' + escape(task['project']) if task['project'] else 'Вхідні'}")
-    lines.append(f"Пріоритет: {task['priority']}")
+        lines.append(t("card_repeat", r=escape(task["todoist_repeat"])))
+    lines.append(t("card_project", p="#" + escape(task["project"]) if task["project"] else t("card_inbox")))
+    lines.append(t("card_priority", p=task["priority"]))
     if task["tracked"]:
-        lines.append(f"Витрачено: {fmt.duration(task['tracked'])}")
+        lines.append(t("card_tracked", d=fmt.duration(task["tracked"])))
     if task["notes"]:
         lines.append(f"\n{escape(task['notes'])}")
     if task.get("todoist_id"):
-        lines.append("<i>Синхронізовано з Todoist</i>")
+        lines.append(f"<i>{t('card_synced')}</i>")
     if task["done_at"]:
-        lines.append("\nВиконано.")
+        lines.append("\n" + t("card_done"))
 
     tid = task["id"]
 
     def cb(action: str, arg: str = "") -> TaskCb:
         return TaskCb(action=action, id=tid, arg=arg, view=view)
 
-    first = [("Повернути", cb("undo"))] if task["done_at"] else [("Готово", cb("done")), ("Старт таймера", cb("go"))]
+    first = [(t("btn_undo"), cb("undo"))] if task["done_at"] else [(t("btn_done"), cb("done")), (t("btn_go"), cb("go"))]
     rows = [
         first,
-        [("Сьогодні", cb("due", "0")), ("Завтра", cb("due", "1")), ("+7 днів", cb("due", "7")), ("Без дати", cb("due", "x"))],
-        [("Пріоритет " + str(p), cb("pri", str(p))) for p in (1, 2, 3, 4) if p != task["priority"]],
-        [("Перейменувати", cb("ren")), ("Видалити", cb("del"))],
-        [("До списку", ListCb(view=view if view in VIEW_TITLES else "today"))],
+        [
+            (t("btn_today_short"), cb("due", "0")),
+            (t("btn_tomorrow"), cb("due", "1")),
+            (t("btn_plus7"), cb("due", "7")),
+            (t("btn_nodate"), cb("due", "x")),
+        ],
+        [(t("btn_priority", p=p), cb("pri", str(p))) for p in (1, 2, 3, 4) if p != task["priority"]],
+        [(t("btn_rename"), cb("ren")), (t("btn_delete"), cb("del"))],
+        [(t("btn_back"), ListCb(view=view if view in VIEWS else "today"))],
     ]
     return "\n".join(lines), ikb(rows)
 
@@ -231,21 +206,21 @@ def task_card(task: dict, today: date, view: str) -> tuple[str, InlineKeyboardMa
 async def render_timer(store: Store, uid: int) -> tuple[str, InlineKeyboardMarkup]:
     running = await store.running(uid)
     report = await store.report(uid, 1)
-    today_total = f"Сьогодні разом: {fmt.duration(report['total'])}"
+    today_total = t("today_total", d=fmt.duration(report["total"]))
     if running:
         elapsed = now() - running["started_at"]
         started = store.local(running["started_at"]).strftime("%H:%M")
         project = f"\n#{escape(running['project'])}" if running["project"] else ""
         text = (
             f"<b>{escape(running['title'])}</b>{project}\n\n"
-            f"<code>{fmt.clock(elapsed)}</code>  з {started}\n\n{today_total}"
+            f"<code>{fmt.clock(elapsed)}</code>  {t('since', time=started)}\n\n{today_total}"
         )
-        return text, ikb([[("Стоп", TimerCb(action="stop")), ("Оновити", TimerCb(action="show"))]])
+        return text, ikb([[(t("btn_stop"), TimerCb(action="stop")), (t("btn_refresh"), TimerCb(action="show"))]])
 
     recent = await store.recent_titles(uid, 5)
-    text = f"Таймер не запущено.\n{today_total}\n\nЗапусти: <code>/go назва #проєкт</code>"
+    text = t("timer_idle", total=today_total)
     if recent:
-        text += "\nабо продовж одне з останніх:"
+        text += t("timer_recent")
     rows = [[(short(r["title"], 40), TimerCb(action="again", n=i))] for i, r in enumerate(recent)]
     return text, ikb(rows)
 
@@ -253,20 +228,20 @@ async def render_timer(store: Store, uid: int) -> tuple[str, InlineKeyboardMarku
 async def render_report(store: Store, uid: int, days: int = 7) -> str:
     r = await store.report(uid, days)
     if not r["total"]:
-        return "За останні 7 днів часу не записано. Запусти таймер з картки задачі або через /go."
+        return t("report_empty")
     top = r["by_project"][0]["seconds"]
-    lines = [f"<b>Тиждень</b>  {fmt.duration(r['total'])}", "", "<b>Проєкти</b>", "<pre>"]
+    lines = [f"<b>{t('report_week')}</b>  {fmt.duration(r['total'])}", "", f"<b>{t('report_projects')}</b>", "<pre>"]
     for row in r["by_project"]:
         lines.append(f"{short(row['name'], 16):<16} {fmt.bar(row['seconds'], top, 10)} {fmt.duration(row['seconds'])}")
-    lines += ["</pre>", "<b>Дні</b>", "<pre>"]
+    lines += ["</pre>", f"<b>{t('report_days')}</b>", "<pre>"]
     peak = max(d["seconds"] for d in r["by_day"]) or 1
     for d in r["by_day"]:
         day = date.fromisoformat(d["date"])
-        label = f"{fmt.WEEKDAYS_SHORT[day.weekday()]} {day.day:>2}"
+        label = f"{i18n.weekdays()[day.weekday()]} {day.day:>2}"
         lines.append(f"{label}  {fmt.bar(d['seconds'], peak, 12)} {fmt.duration(d['seconds']) if d['seconds'] else ''}")
     lines.append("</pre>")
     if r["by_task"]:
-        lines.append("<b>Найбільше часу</b>")
+        lines.append(f"<b>{t('report_top')}</b>")
         for row in r["by_task"][:5]:
             lines.append(f"{escape(short(row['name'], 40))} — {fmt.duration(row['seconds'])}")
     return "\n".join(lines)
@@ -282,11 +257,11 @@ async def edit_or_send(cq: CallbackQuery, text: str, kb: InlineKeyboardMarkup | 
 
 async def send_help(message: Message, store: Store) -> None:
     ai_on = await has_ai(store, message.from_user.id)
-    await message.answer(HELP + (HELP_AI_ON if ai_on else HELP_AI_OFF), reply_markup=main_kb(ai_on))
+    await message.answer(t("help") + t("help_ai_on" if ai_on else "help_ai_off"), reply_markup=main_kb(ai_on))
 
 
 def provider_rows(providers: list[str]) -> list[list[tuple[str, CallbackData]]]:
-    return [[(f"Підключити {ai.LABELS[p]}", AiCb(action="add", provider=p))] for p in providers]
+    return [[(t("connect_provider", name=ai.LABELS[p]), AiCb(action="add", provider=p))] for p in providers]
 
 
 @router.message(CommandStart())
@@ -296,8 +271,8 @@ async def on_start(message: Message, state: FSMContext, store: Store) -> None:
     uid = message.from_user.id
     if not await store.ai_offered(uid) and not await has_ai(store, uid):
         await store.mark_ai_offered(uid)
-        rows = provider_rows(list(ai.LABELS)) + [[("Не зараз", AiCb(action="skip"))]]
-        await message.answer(OFFER, reply_markup=ikb(rows))
+        rows = provider_rows(list(ai.LABELS)) + [[(t("not_now"), AiCb(action="skip"))]]
+        await message.answer(t("offer"), reply_markup=ikb(rows))
 
 
 @router.message(Command("help"))
@@ -306,35 +281,35 @@ async def on_help(message: Message, store: Store) -> None:
 
 
 @router.message(Command("today"))
-@router.message(F.text == BTN_TODAY)
+@router.message(F.text.in_(i18n.both("btn_today")))
 async def on_today(message: Message, store: Store) -> None:
     text, kb = await render_list(store, message.from_user.id, "today")
     await message.answer(text, reply_markup=kb)
 
 
 @router.message(Command("inbox"))
-@router.message(F.text == BTN_INBOX)
+@router.message(F.text.in_(i18n.both("btn_inbox")))
 async def on_inbox(message: Message, store: Store) -> None:
     text, kb = await render_list(store, message.from_user.id, "inbox")
     await message.answer(text, reply_markup=kb)
 
 
 @router.message(Command("upcoming"))
-@router.message(F.text == BTN_NEXT)
+@router.message(F.text.in_(i18n.both("btn_next")))
 async def on_upcoming(message: Message, store: Store) -> None:
     text, kb = await render_list(store, message.from_user.id, "upcoming")
     await message.answer(text, reply_markup=kb)
 
 
 @router.message(Command("projects"))
-@router.message(F.text == BTN_PROJECTS)
+@router.message(F.text.in_(i18n.both("btn_projects")))
 async def on_projects(message: Message, store: Store) -> None:
     projects = await store.projects(message.from_user.id)
     if not projects:
-        await message.answer("Проєктів ще немає. Додай задачу з #назвою — проєкт створиться сам.")
+        await message.answer(t("no_projects"))
         return
     rows = [[(f"#{short(p['name'], 28)}  {p['open']}", ListCb(view="project", pid=p["id"]))] for p in projects]
-    await message.answer("<b>Проєкти</b>", reply_markup=ikb(rows))
+    await message.answer(f"<b>{t('projects_title')}</b>", reply_markup=ikb(rows))
 
 
 @router.callback_query(ListCb.filter())
@@ -349,7 +324,7 @@ async def on_task_cb(cq: CallbackQuery, callback_data: TaskCb, store: Store, sta
     uid, tid, action, view = cq.from_user.id, callback_data.id, callback_data.action, callback_data.view
     task = await store.task(uid, tid)
     if not task:
-        await cq.answer("Задачу вже видалено.", show_alert=True)
+        await cq.answer(t("task_gone"), show_alert=True)
         return
 
     try:
@@ -368,7 +343,7 @@ async def handle_task_action(
     if action in ("done", "ldone"):
         task = await todoist.complete(store, uid, task)
         repeats = task["recur"] or task["todoist_repeat"]
-        note = f"Наступного разу: {fmt.day(task['due_date'], today)}" if repeats and task["due_date"] else "Готово"
+        note = t("next_time", day=fmt.day(task["due_date"], today)) if repeats and task["due_date"] else t("done")
         if action == "ldone":
             text, kb = await render_list(store, uid, view, int(callback_data.arg or 0))
             await edit_or_send(cq, text, kb)
@@ -380,7 +355,7 @@ async def handle_task_action(
         await store.start(uid, task_id=tid)
         text, kb = await render_timer(store, uid)
         await edit_or_send(cq, text, kb)
-        await cq.answer("Таймер пішов")
+        await cq.answer(t("timer_started"))
         return
     elif action == "due":
         arg = callback_data.arg
@@ -393,14 +368,14 @@ async def handle_task_action(
         task = await todoist.update(store, uid, task, priority=int(callback_data.arg))
     elif action == "del":
         await todoist.delete(store, uid, task)
-        text, kb = await render_list(store, uid, view if view in VIEW_TITLES else "today")
+        text, kb = await render_list(store, uid, view if view in VIEWS else "today")
         await edit_or_send(cq, text, kb)
-        await cq.answer("Видалено")
+        await cq.answer(t("deleted"))
         return
     elif action == "ren":
         await state.set_state(Rename.title)
         await state.update_data(task_id=tid)
-        await cq.message.answer(f"Нова назва для «{escape(task['title'])}»:")
+        await cq.message.answer(t("rename_prompt", title=escape(task["title"])))
         await cq.answer()
         return
 
@@ -428,7 +403,7 @@ async def on_rename(message: Message, state: FSMContext, store: Store) -> None:
 
 
 @router.message(Command("timer"))
-@router.message(F.text == BTN_TIMER)
+@router.message(F.text.in_(i18n.both("btn_timer")))
 async def on_timer(message: Message, store: Store) -> None:
     text, kb = await render_timer(store, message.from_user.id)
     await message.answer(text, reply_markup=kb)
@@ -454,10 +429,10 @@ async def on_go(message: Message, command: CommandObject, store: Store) -> None:
 async def on_stop(message: Message, store: Store) -> None:
     entry = await store.stop(message.from_user.id)
     if not entry:
-        await message.answer("Таймер і так не йде.")
+        await message.answer(t("timer_not_running"))
         return
     spent = entry["stopped_at"] - entry["started_at"]
-    await message.answer(f"Зупинено: <b>{escape(entry['title'])}</b>, {fmt.duration(spent)}.")
+    await message.answer(t("stopped", title=escape(entry["title"]), d=fmt.duration(spent)))
 
 
 @router.message(Command("log"))
@@ -469,11 +444,11 @@ async def on_log(message: Message, command: CommandObject, store: Store) -> None
         args = (args[: m.start()] + args[m.end() :]).strip()
     seconds, title = parse_duration(args)
     if not seconds:
-        await message.answer("Формат: <code>/log 45m назва #проєкт</code> або <code>/log 1:30 рев'ю</code>")
+        await message.answer(t("log_format"))
         return
     entry = await store.log(message.from_user.id, title, seconds, project)
-    tail = f" у #{escape(entry['project'])}" if entry["project"] else ""
-    await message.answer(f"Записано {fmt.duration(seconds)}: <b>{escape(entry['title'])}</b>{tail}.")
+    tail = t("logged_in", p=escape(entry["project"])) if entry["project"] else ""
+    await message.answer(t("logged", d=fmt.duration(seconds), title=escape(entry["title"]), tail=tail))
 
 
 @router.callback_query(TimerCb.filter())
@@ -483,7 +458,7 @@ async def on_timer_cb(cq: CallbackQuery, callback_data: TimerCb, store: Store) -
     if callback_data.action == "stop":
         entry = await store.stop(uid)
         if entry:
-            note = f"Записано {fmt.duration(entry['stopped_at'] - entry['started_at'])}"
+            note = t("logged_short", d=fmt.duration(entry["stopped_at"] - entry["started_at"]))
     elif callback_data.action == "again":
         recent = await store.recent_titles(uid, 5)
         if callback_data.n < len(recent):
@@ -495,7 +470,7 @@ async def on_timer_cb(cq: CallbackQuery, callback_data: TimerCb, store: Store) -
 
 
 @router.message(Command("report"))
-@router.message(F.text == BTN_REPORT)
+@router.message(F.text.in_(i18n.both("btn_report")))
 async def on_report(message: Message, store: Store) -> None:
     await message.answer(await render_report(store, message.from_user.id))
 
@@ -504,7 +479,7 @@ async def render_ai(store: Store, uid: int) -> tuple[str, InlineKeyboardMarkup]:
     connected = await store.ai_key_providers(uid)
     missing = [p for p in ai.LABELS if p not in connected]
     if not connected:
-        text = OFFER.rsplit("\n\n", 1)[0] + "\n\nОбери, чий ключ додати:"
+        text = t("offer").rsplit("\n\n", 1)[0] + "\n\n" + t("ai_pick")
         return text, ikb(provider_rows(missing))
 
     current = await ai.pick_provider(store, uid)
@@ -512,10 +487,10 @@ async def render_ai(store: Store, uid: int) -> tuple[str, InlineKeyboardMarkup]:
     for p in connected:
         mark = "● " if p == current else ""
         rows.append(
-            [(mark + ai.LABELS[p], AiCb(action="use", provider=p)), ("Видалити ключ", AiCb(action="del", provider=p))]
+            [(mark + ai.LABELS[p], AiCb(action="use", provider=p)), (t("ai_delete_key"), AiCb(action="del", provider=p))]
         )
     rows += provider_rows(missing)
-    text = f"Зараз відповідає <b>{ai.LABELS[current]}</b>.\n\nНатисни на модель, щоб відповідала вона."
+    text = t("ai_current", name=ai.LABELS[current])
     return text, ikb(rows)
 
 
@@ -534,7 +509,7 @@ async def on_ai_cb(cq: CallbackQuery, callback_data: AiCb, state: FSMContext, st
     uid, action, provider = cq.from_user.id, callback_data.action, callback_data.provider
     if action == "skip":
         await state.clear()
-        await edit_or_send(cq, "Добре. Якщо передумаєш — /ai.", None)
+        await edit_or_send(cq, t("ai_skip"), None)
         await cq.answer()
         return
     if action == "add":
@@ -543,11 +518,8 @@ async def on_ai_cb(cq: CallbackQuery, callback_data: AiCb, state: FSMContext, st
         await state.update_data(provider=provider)
         await edit_or_send(
             cq,
-            f"<b>{ai.LABELS[provider]}</b>, {price}.\n\n"
-            f"1. Відкрий {url} і створи ключ.\n"
-            "2. Надішли його сюди одним повідомленням.\n\n"
-            "Повідомлення з ключем я одразу видалю з чату.",
-            ikb([[("Скасувати", AiCb(action="cancel"))]]),
+            t("ai_add_steps", name=ai.LABELS[provider], price=t(price), url=url),
+            ikb([[(t("cancel"), AiCb(action="cancel"))]]),
         )
         await cq.answer()
         return
@@ -558,7 +530,7 @@ async def on_ai_cb(cq: CallbackQuery, callback_data: AiCb, state: FSMContext, st
         await store.set_ai_provider(uid, provider)
     elif action == "del":
         await store.delete_ai_key(uid, provider)
-        note = f"Ключ {ai.LABELS[provider]} видалено"
+        note = t("ai_key_deleted", name=ai.LABELS[provider])
     text, kb = await render_ai(store, uid)
     await edit_or_send(cq, text, kb)
     await cq.answer(note)
@@ -580,23 +552,18 @@ async def on_key(message: Message, state: FSMContext, settings: Settings, store:
     await message.bot.send_chat_action(message.chat.id, "typing")
     ok = await ai.check_key(settings, provider, key)
     if ok is False:
-        await message.answer(f"{ai.LABELS[provider]} не прийняв цей ключ. Перевір його і надішли ще раз.")
+        await message.answer(t("ai_key_rejected", name=ai.LABELS[provider]))
         return
     await state.clear()
     await store.set_ai_key(message.from_user.id, provider, key)
-    note = "" if ok else " Перевірити його зараз не вдалося, тож якщо щось не так — /ai."
-    await message.answer(
-        f"Готово, підключено {ai.LABELS[provider]}.{note}\n\n"
-        "Пиши питання зі знаком <code>?</code> на початку, наприклад:\n"
-        "<code>? з чого мені почати сьогодні</code>",
-        reply_markup=main_kb(True),
-    )
+    note = "" if ok else t("ai_key_unchecked")
+    await message.answer(t("ai_connected", name=ai.LABELS[provider], note=note), reply_markup=main_kb(True))
 
 
 @router.message(Command("forget"))
 async def on_forget(message: Message, store: Store) -> None:
     await store.ai_forget(message.from_user.id)
-    await message.answer("Памʼять розмови очищено.")
+    await message.answer(t("forgot"))
 
 
 async def keep_typing(bot: Bot, chat_id: int) -> None:
@@ -610,7 +577,7 @@ async def keep_typing(bot: Bot, chat_id: int) -> None:
 
 
 async def answer_ai(message: Message, question: str, settings: Settings, store: Store) -> None:
-    placeholder = await message.answer("<i>Думаю…</i>")
+    placeholder = await message.answer(f"<i>{t('thinking')}</i>")
     typing = asyncio.create_task(keep_typing(message.bot, message.chat.id))
     try:
         result = await ai.ask(settings, store, message.from_user.id, question)
@@ -619,14 +586,14 @@ async def answer_ai(message: Message, question: str, settings: Settings, store: 
         return
     except Exception:
         log.exception("помилка асистента")
-        await placeholder.edit_text("Щось пішло не так. Спробуй ще раз трохи згодом.")
+        await placeholder.edit_text(t("ai_failed"))
         return
     finally:
         typing.cancel()
 
     text = escape(result["reply"])
     if result["added"]:
-        text += "\n\n<b>Додано:</b>\n" + "\n".join(f"— {escape(t['title'])}" for t in result["added"])
+        text += f"\n\n<b>{t('ai_added')}</b>\n" + "\n".join(f"— {escape(task['title'])}" for task in result["added"])
     text += f"\n\n<i>{result['label']}</i>"
     chunks = [text[i : i + 4000] for i in range(0, len(text), 4000)]
     await placeholder.edit_text(chunks[0])
@@ -636,21 +603,16 @@ async def answer_ai(message: Message, question: str, settings: Settings, store: 
 
 async def render_todoist(store: Store, uid: int) -> tuple[str, InlineKeyboardMarkup]:
     if not await store.todoist_token(uid):
-        text = (
-            "<b>Todoist</b> не підключено.\n\n"
-            "Після підключення задачі з Todoist зʼявляться в «Сьогодні», «Вхідні», «Наступні» і в проєктах, "
-            "а все, що ти робиш тут (готово, дата, пріоритет, нова задача), піде назад у Todoist."
-        )
-        return text, ikb([[("Підключити Todoist", TodoistCb(action="add"))]])
+        return t("td_off"), ikb([[(t("td_connect"), TodoistCb(action="add"))]])
     try:
         await todoist.sync(store, uid)
-        status = "Синхронізація працює."
+        status = t("td_ok")
     except todoist.TodoistError as exc:
         status = escape(str(exc))
-    open_count = len([t for t in await store.tasks(uid, "all") if t["todoist_id"]])
-    text = f"<b>Todoist</b> підключено. Відкритих задач з Todoist: {open_count}.\n{status}"
+    open_count = len([task for task in await store.tasks(uid, "all") if task["todoist_id"]])
+    text = t("td_on", n=open_count, status=status)
     return text, ikb(
-        [[("Оновити зараз", TodoistCb(action="sync"))], [("Відключити Todoist", TodoistCb(action="del"))]]
+        [[(t("td_refresh"), TodoistCb(action="sync"))], [(t("td_disconnect"), TodoistCb(action="del"))]]
     )
 
 
@@ -671,12 +633,8 @@ async def on_todoist_cb(cq: CallbackQuery, callback_data: TodoistCb, state: FSMC
         await state.set_state(AddTodoist.token)
         await edit_or_send(
             cq,
-            "<b>Підключення Todoist</b>\n\n"
-            f"1. Відкрий {todoist.TOKEN_URL}\n"
-            "   (Налаштування → Інтеграції → Для розробників).\n"
-            "2. Скопіюй «Токен API» і надішли його сюди одним повідомленням.\n\n"
-            "Повідомлення з токеном я одразу видалю з чату, а сам токен зберігаю зашифрованим.",
-            ikb([[("Скасувати", TodoistCb(action="cancel"))]]),
+            t("td_steps", url=todoist.TOKEN_URL),
+            ikb([[(t("cancel"), TodoistCb(action="cancel"))]]),
         )
         await cq.answer()
         return
@@ -684,11 +642,11 @@ async def on_todoist_cb(cq: CallbackQuery, callback_data: TodoistCb, state: FSMC
         await state.clear()
     elif action == "sync":
         todoist.forget(uid)
-        note = "Оновлено"
+        note = t("td_refreshed")
     elif action == "del":
         await store.delete_todoist(uid)
         todoist.forget(uid)
-        note = "Todoist відключено"
+        note = t("td_disconnected")
     text, kb = await render_todoist(store, uid)
     await edit_or_send(cq, text, kb)
     await cq.answer(note)
@@ -711,10 +669,10 @@ async def on_todoist_token(message: Message, state: FSMContext, settings: Settin
     ok = await todoist.check_token(token)
     log.info("todoist: token check for user %s -> %s", message.from_user.id, ok)
     if ok is False:
-        await message.answer("Todoist не прийняв цей токен. Перевір його і надішли ще раз.")
+        await message.answer(t("td_token_rejected"))
         return
     if ok is None:
-        await message.answer("Не вдалося достукатися до Todoist. Спробуй надіслати токен трохи згодом.")
+        await message.answer(t("td_unreachable"))
         return
     await state.clear()
     uid = message.from_user.id
@@ -723,16 +681,29 @@ async def on_todoist_token(message: Message, state: FSMContext, settings: Settin
     try:
         await todoist.sync(store, uid)
     except todoist.TodoistError as exc:
-        await message.answer(f"Токен збережено, але перша синхронізація не вдалася: {escape(str(exc))}")
+        await message.answer(t("td_first_sync_failed", err=escape(str(exc))))
         return
-    count = len([t for t in await store.tasks(uid, "all") if t["todoist_id"]])
+    count = len([task for task in await store.tasks(uid, "all") if task["todoist_id"]])
     log.info("todoist: user %s connected, %s open tasks synced", uid, count)
-    await message.answer(
-        f"Готово, Todoist підключено. Підтягнув відкритих задач: {count}.\n\n"
-        "Тепер вони є в «Сьогодні», «Вхідні» і «Наступні», а нові задачі з бота теж ідуть у Todoist."
-    )
+    await message.answer(t("td_connected", n=count))
     text, kb = await render_list(store, uid, "today")
     await message.answer(text, reply_markup=kb)
+
+
+@router.message(Command("lang"))
+async def on_lang(message: Message) -> None:
+    rows = [[(name, LangCb(lang=code)) for code, name in LANG_NAMES.items()]]
+    await message.answer(t("lang_prompt"), reply_markup=ikb(rows))
+
+
+@router.callback_query(LangCb.filter())
+async def on_lang_cb(cq: CallbackQuery, callback_data: LangCb, store: Store) -> None:
+    await store.set_lang(cq.from_user.id, callback_data.lang)
+    i18n.use(callback_data.lang)
+    await edit_or_send(cq, t("lang_set"), None)
+    await cq.answer()
+    ai_on = await has_ai(store, cq.from_user.id)
+    await cq.message.answer(t("help") + t("help_ai_on" if ai_on else "help_ai_off"), reply_markup=main_kb(ai_on))
 
 
 # має бути останнім хендлером: ловить будь-який текст як нову задачу
@@ -746,7 +717,7 @@ async def on_text(message: Message, settings: Settings, store: Store) -> None:
         return
     task = await todoist.add(store, message.from_user.id, parse_task(text, store.today()))
     card, kb = task_card(task, store.today(), "today")
-    await message.answer("Додано\n\n" + card, reply_markup=kb)
+    await message.answer(t("added") + "\n\n" + card, reply_markup=kb)
 
 
 async def reminders(bot: Bot, store: Store) -> None:
@@ -754,16 +725,17 @@ async def reminders(bot: Bot, store: Store) -> None:
         try:
             for task in await store.due_reminders():
                 await store.mark_reminded(task["id"])
+                i18n.use(await store.lang(task["user_id"]))
                 kb = ikb(
                     [
                         [
-                            ("Готово", TaskCb(action="done", id=task["id"])),
-                            ("Старт таймера", TaskCb(action="go", id=task["id"])),
+                            (t("btn_done"), TaskCb(action="done", id=task["id"])),
+                            (t("btn_go"), TaskCb(action="go", id=task["id"])),
                         ],
-                        [("Завтра", TaskCb(action="due", id=task["id"], arg="1"))],
+                        [(t("btn_tomorrow"), TaskCb(action="due", id=task["id"], arg="1"))],
                     ]
                 )
-                await bot.send_message(task["user_id"], f"Час: <b>{escape(task['title'])}</b>", reply_markup=kb)
+                await bot.send_message(task["user_id"], t("reminder", title=escape(task["title"])), reply_markup=kb)
         except asyncio.CancelledError:
             raise
         except Exception:  # помилка відправки не повинна зупиняти цикл
@@ -777,18 +749,8 @@ async def setup(bot: Bot, dp: Dispatcher, store: Store) -> None:
     dp.callback_query.outer_middleware(users)
     dp.include_router(router)
 
-    await bot.set_my_commands(
-        [
-            BotCommand(command="today", description="Задачі на сьогодні"),
-            BotCommand(command="inbox", description="Вхідні"),
-            BotCommand(command="upcoming", description="Наступні 14 днів"),
-            BotCommand(command="timer", description="Таймер"),
-            BotCommand(command="go", description="Запустити таймер: /go назва #проєкт"),
-            BotCommand(command="stop", description="Зупинити таймер"),
-            BotCommand(command="log", description="Дописати час: /log 45m назва"),
-            BotCommand(command="report", description="Звіт за тиждень"),
-            BotCommand(command="ai", description="Асистент: підключити або налаштувати"),
-            BotCommand(command="todoist", description="Синхронізація з Todoist"),
-            BotCommand(command="help", description="Як користуватися"),
-        ]
-    )
+    # англійське меню для всіх, українське для тих, у кого Telegram українською
+    for lang, code in (("en", None), ("uk", "uk")):
+        i18n.use(lang)
+        names = ("today", "inbox", "upcoming", "timer", "go", "stop", "log", "report", "ai", "todoist", "lang", "help")
+        await bot.set_my_commands([BotCommand(command=c, description=t("cmd_" + c)) for c in names], language_code=code)

@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 import aiosqlite
 from cryptography.fernet import Fernet, InvalidToken
 
+from .i18n import t
 from .parse import Parsed, next_due
 
 SCHEMA = """
@@ -119,17 +120,22 @@ class Store:
         self.db.row_factory = aiosqlite.Row
         await self.db.executescript(SCHEMA)
         await self._add_column("users", "ai_offered", "INTEGER NOT NULL DEFAULT 0")
+        if await self._add_column("users", "lang", "TEXT"):
+            # хто користувався ботом до появи англійської, лишається на українській
+            await self.db.execute("UPDATE users SET lang = 'uk'")
         await self._add_column("projects", "todoist_id", "TEXT")
         await self._add_column("tasks", "todoist_id", "TEXT")
         await self._add_column("tasks", "todoist_repeat", "TEXT")
         await self.db.execute("CREATE INDEX IF NOT EXISTS tasks_todoist ON tasks(user_id, todoist_id)")
         await self.db.commit()
 
-    async def _add_column(self, table: str, column: str, ddl: str) -> None:
+    async def _add_column(self, table: str, column: str, ddl: str) -> bool:
         # старі бази створені без нових колонок, а CREATE TABLE IF NOT EXISTS їх не додає
         columns = {r["name"] for r in await self._all(f"PRAGMA table_info({table})")}
         if column not in columns:
             await self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+            return True
+        return False
 
     async def close(self) -> None:
         if self.db:
@@ -159,12 +165,22 @@ class Store:
         return int(datetime(d.year, d.month, d.day, tzinfo=self.tz).timestamp())
 
 
-    async def ensure_user(self, user_id: int, name: str) -> None:
+    async def ensure_user(self, user_id: int, name: str, lang: str = "uk") -> str:
+        """Створює або оновлює користувача і повертає його мову (нова — з налаштувань Telegram)."""
         await self._run(
-            "INSERT INTO users (id, name, created_at) VALUES (?, ?, ?) "
+            "INSERT INTO users (id, name, lang, created_at) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET name = excluded.name",
-            (user_id, name, now()),
+            (user_id, name, lang, now()),
         )
+        row = await self._one("SELECT lang FROM users WHERE id = ?", (user_id,))
+        return (row and row["lang"]) or lang
+
+    async def lang(self, user_id: int) -> str | None:
+        row = await self._one("SELECT lang FROM users WHERE id = ?", (user_id,))
+        return row["lang"] if row else None
+
+    async def set_lang(self, user_id: int, lang: str) -> None:
+        await self._run("UPDATE users SET lang = ? WHERE id = ?", (lang, user_id))
 
     async def ai_provider(self, user_id: int) -> str | None:
         row = await self._one("SELECT ai_provider FROM users WHERE id = ?", (user_id,))
@@ -505,7 +521,7 @@ class Store:
             project_id = await self.project_id(user_id, project)
         await self._run(
             "INSERT INTO entries (user_id, task_id, project_id, title, started_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, task_id, project_id, (title or "Без назви")[:200], stamp),
+            (user_id, task_id, project_id, (title or t("untitled"))[:200], stamp),
         )
         return await self.running(user_id)
 
@@ -525,7 +541,7 @@ class Store:
         project_id = await self.project_id(user_id, project)
         entry_id = await self._run(
             "INSERT INTO entries (user_id, project_id, title, started_at, stopped_at) VALUES (?, ?, ?, ?, ?)",
-            (user_id, project_id, (title or "Без назви")[:200], end - seconds, end),
+            (user_id, project_id, (title or t("untitled"))[:200], end - seconds, end),
         )
         return await self._one(
             f"SELECT {ENTRY_COLUMNS} FROM entries e LEFT JOIN projects p ON p.id = e.project_id WHERE e.id = ?",
@@ -574,7 +590,7 @@ class Store:
                 continue
             secs = end - start
             total += secs
-            key = e["project"] or "Без проєкту"
+            key = e["project"] or t("no_project")
             by_project[key] = by_project.get(key, 0) + secs
             by_task[e["title"]] = by_task.get(e["title"], 0) + secs
             # ділимо запис по півночах, щоб кожен день отримав свою частку

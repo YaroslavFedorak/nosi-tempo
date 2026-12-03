@@ -9,7 +9,8 @@ A task manager and time tracker as a Telegram bot. Think of a small Todoist and
 Toggl Track in one chat, with an optional LLM assistant that can read your tasks and plan with you.
 Anyone can use it; every user's data is separate.
 
-The bot speaks Ukrainian.
+The bot speaks English and Ukrainian: new users get the language of their Telegram app,
+and `/lang` switches it at any time.
 
 ## Features
 
@@ -60,6 +61,7 @@ The bot speaks Ukrainian.
 | `/report` | weekly report |
 | `/ai` | connect a key, switch or remove models |
 | `/forget` | clear the conversation with the assistant |
+| `/lang` | switch between English and Ukrainian |
 
 ## Stack
 

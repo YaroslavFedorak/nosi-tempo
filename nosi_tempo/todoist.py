@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import aiohttp
 
 from .db import Store
+from .i18n import t
 from .parse import Parsed
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,10 @@ class TodoistError(Exception):
     pass
 
 
+class TodoistAuthError(TodoistError):
+    pass
+
+
 async def _req(token: str, method: str, path: str, *, params: dict | None = None, json: dict | None = None) -> Any:
     try:
         async with aiohttp.ClientSession(timeout=TIMEOUT) as session:
@@ -44,16 +49,16 @@ async def _req(token: str, method: str, path: str, *, params: dict | None = None
                 if resp.status == 404:
                     return None
                 if resp.status in (401, 403):
-                    raise TodoistError("Todoist не прийняв токен. Підключи його заново: /todoist")
+                    raise TodoistAuthError(t("td_bad_token"))
                 if resp.status >= 400:
                     body = (await resp.text())[:200]
                     log.warning("Todoist %s %s -> %s %s", method, path, resp.status, body)
-                    raise TodoistError(f"Todoist відповів помилкою {resp.status}. Спробуй трохи згодом.")
+                    raise TodoistError(t("td_http", status=resp.status))
                 if resp.status == 204:
                     return {}
                 return await resp.json()
     except (aiohttp.ClientError, TimeoutError) as exc:
-        raise TodoistError("Todoist зараз недоступний. Спробуй трохи згодом.") from exc
+        raise TodoistError(t("td_down")) from exc
 
 
 async def _paged(token: str, path: str) -> list[dict]:
@@ -75,8 +80,10 @@ async def check_token(token: str) -> bool | None:
     try:
         await _req(token, "GET", "/projects", params={"limit": 1})
         return True
-    except TodoistError as exc:
-        return False if "токен" in str(exc) else None
+    except TodoistAuthError:
+        return False
+    except TodoistError:
+        return None
 
 
 def parse_due(due: dict | None, tz: ZoneInfo) -> tuple[str | None, str | None]:
@@ -98,7 +105,7 @@ def to_local(task: dict, tz: ZoneInfo) -> dict:
     priority = min(4, max(1, 5 - int(task.get("priority") or 1)))
     return {
         "todoist_id": str(task["id"]),
-        "title": task.get("content") or "Без назви",
+        "title": task.get("content") or t("untitled"),
         "notes": task.get("description") or "",
         "priority": priority,
         "due_date": due_date,
@@ -148,7 +155,7 @@ async def sync(store: Store, uid: int, max_age: float = FRESH) -> bool:
         await store.apply_todoist(
             uid,
             [
-                {"todoist_id": str(p["id"]), "name": p.get("name") or "Проєкт", "inbox": bool(p.get("inbox_project"))}
+                {"todoist_id": str(p["id"]), "name": p.get("name") or t("project_default"), "inbox": bool(p.get("inbox_project"))}
                 for p in projects
                 if not p.get("is_deleted") and not p.get("is_archived")
             ],

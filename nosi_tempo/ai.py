@@ -7,15 +7,17 @@ import aiohttp
 
 from .config import Settings
 from .db import Store
-from .fmt import WEEKDAYS_SHORT, duration, task_meta
+from .fmt import duration, task_meta
+from .i18n import t, weekdays
 from .parse import parse_task
 from . import todoist
 
 LABELS = {"gemini": "Gemini", "claude": "Claude", "openai": "ChatGPT"}
+# адреса для ключа і ключ тексту з ціною в i18n
 KEY_HELP = {
-    "gemini": ("aistudio.google.com/apikey", "безкоштовний ліміт"),
-    "claude": ("console.anthropic.com/settings/keys", "оплата за використання"),
-    "openai": ("platform.openai.com/api-keys", "оплата за використання"),
+    "gemini": ("aistudio.google.com/apikey", "price_free"),
+    "claude": ("console.anthropic.com/settings/keys", "price_paid"),
+    "openai": ("platform.openai.com/api-keys", "price_paid"),
 }
 # асистент додає задачі рядками «ADD: ...», ми їх парсимо і прибираємо з відповіді
 RX_ADD = re.compile(r"^\s*ADD:\s*(.+?)\s*$", re.MULTILINE)
@@ -40,40 +42,25 @@ async def build_context(store: Store, user_id: int) -> str:
     week = await store.report(user_id, 7)
 
     lines = [
-        f"Зараз {datetime.now(store.tz):%Y-%m-%d %H:%M} ({store.tz.key}), {WEEKDAYS_SHORT[today.weekday()]}.",
+        t("ctx_now", now=f"{datetime.now(store.tz):%Y-%m-%d %H:%M}", tz=store.tz.key, wd=weekdays()[today.weekday()]),
         "",
-        f"Відкриті задачі ({len(tasks)}):",
+        t("ctx_open", n=len(tasks)),
     ]
-    for t in tasks[:80]:
-        meta = task_meta(t, today)
-        lines.append(f"- [p{t['priority']}] {t['title']}" + (f" ({meta})" if meta else ""))
+    for task in tasks[:80]:
+        meta = task_meta(task, today)
+        lines.append(f"- [p{task['priority']}] {task['title']}" + (f" ({meta})" if meta else ""))
     if not tasks:
-        lines.append("- немає")
+        lines.append(t("ctx_none"))
     lines.append("")
     if running:
         elapsed = int(datetime.now().timestamp()) - running["started_at"]
-        lines.append(f"Таймер іде: «{running['title']}», вже {duration(elapsed)}.")
+        lines.append(t("ctx_timer", title=running["title"], d=duration(elapsed)))
     else:
-        lines.append("Таймер зараз не запущено.")
-    lines.append(f"Час за 7 днів: {duration(week['total'])}.")
+        lines.append(t("ctx_no_timer"))
+    lines.append(t("ctx_week", d=duration(week["total"])))
     for row in week["by_project"][:8]:
         lines.append(f"- {row['name']}: {duration(row['seconds'])}")
     return "\n".join(lines)
-
-
-SYSTEM = """Ти — помічник у Telegram-боті Nosi Tempo: задачі та облік часу користувача.
-Відповідай українською, коротко і по суті, без зайвих вступів. Форматування: звичайний текст,
-можна короткі списки з дефісом. Не вигадуй задач чи цифр, яких немає в даних нижче.
-
-Якщо користувач просить створити задачі (або план, який варто записати), додай у кінці
-відповіді по одному рядку на задачу у форматі:
-ADD: <назва> <дата/час словами> #<проєкт> !<1-4>
-Наприклад: ADD: Підготувати звіт завтра о 10:00 #робота !2
-Дата, проєкт і пріоритет необовʼязкові. Не пиши ADD-рядків, якщо про це не просили.
-
-Дані користувача:
-{context}
-"""
 
 
 # модель перевантажена або не відповіла вчасно — варто спробувати наступну
@@ -173,7 +160,7 @@ async def ask(settings: Settings, store: Store, user_id: int, message: str) -> d
     name = await pick_provider(store, user_id)
     key = await store.ai_key(user_id, name) if name else None
     if not name or not key:
-        raise AIError("Асистент не підключений. Додай свій ключ командою /ai.")
+        raise AIError(t("ai_not_connected"))
     history = await store.ai_history(user_id, 12)
     msgs = [{"role": h["role"], "content": h["content"]} for h in history]
     msgs.append({"role": "user", "content": message})
@@ -181,7 +168,7 @@ async def ask(settings: Settings, store: Store, user_id: int, message: str) -> d
         await todoist.sync(store, user_id)  # асистент має бачити і задачі з Todoist
     except todoist.TodoistError:
         pass
-    system = SYSTEM.format(context=await build_context(store, user_id))
+    system = t("system", context=await build_context(store, user_id))
 
     reply = None
     async with aiohttp.ClientSession() as session:
@@ -193,12 +180,12 @@ async def ask(settings: Settings, store: Store, user_id: int, message: str) -> d
             except Busy:
                 continue
     if reply is None:
-        raise AIError(f"{LABELS[name]} зараз перевантажений і не відповідає. Спробуй за кілька хвилин.")
+        raise AIError(t("ai_busy", name=LABELS[name]))
 
     added = []
     for line in RX_ADD.findall(reply):
         added.append(await todoist.add(store, user_id, parse_task(line, store.today())))
-    visible = RX_ADD.sub("", reply).strip() or "Готово."
+    visible = RX_ADD.sub("", reply).strip() or t("ai_done")
 
     await store.ai_remember(user_id, "user", message)
     await store.ai_remember(user_id, "assistant", reply)

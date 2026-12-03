@@ -16,6 +16,10 @@ Data is stored in `~/.nosi-tempo/tempo.db`. Set `NOSI_TEMPO_DB` to use another f
 Put `--json` before the command when you need structured output to reason over
 (`tempo.py --json list all`); show the user the plain-text version or your own summary.
 
+Output is in English. When the user writes in Ukrainian, put `--lang uk` before the command
+(`tempo.py --lang uk list today`), or set `NOSI_TEMPO_LANG=uk`. The quick-add parser understands
+both languages either way.
+
 ## Quick-add syntax
 
 Pass the user's words to `add` as they said them. The parser pulls out:
@@ -50,8 +54,8 @@ shows the result and saves nothing.
 
 ## How to work with the user
 
-- Reply in the user's language. The script's own output is Ukrainian; translate or summarise it
-  when the user writes in another language.
+- Reply in the user's language. Use `--lang uk` for Ukrainian speakers; for any other language
+  run it in English and translate or summarise the output.
 - Task IDs are shown as `[12]`. When the user refers to a task by name, run `list all` (or
   `--json list all`) and pick the match; ask if two tasks fit.
 - Confirm before `delete` and before completing several tasks at once.

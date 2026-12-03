@@ -3,10 +3,7 @@ from __future__ import annotations
 from datetime import date
 from html import escape
 
-from .parse import recur_label
-
-MONTHS = ["січ", "лют", "бер", "квіт", "трав", "черв", "лип", "серп", "вер", "жовт", "лист", "груд"]
-WEEKDAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "нд"]
+from .i18n import months, recur_label, t, weekdays
 
 
 def duration(seconds: int) -> str:
@@ -14,13 +11,13 @@ def duration(seconds: int) -> str:
     hours, rest = divmod(seconds, 3600)
     minutes = rest // 60
     if hours and minutes:
-        return f"{hours} год {minutes} хв"
+        return t("dur_hm", h=hours, m=minutes)
     if hours:
-        return f"{hours} год"
+        return t("dur_h", h=hours)
     if minutes:
-        return f"{minutes} хв"
+        return t("dur_m", m=minutes)
     # без «<»: текст іде в Telegram як HTML, і «<1» ламав повідомлення
-    return "менше 1 хв" if seconds else "0 хв"
+    return t("dur_lt1") if seconds else t("dur_0")
 
 
 def clock(seconds: int) -> str:
@@ -37,12 +34,12 @@ def day(d: date | str | None, today: date) -> str:
         d = date.fromisoformat(d)
     delta = (d - today).days
     if delta == 0:
-        return "сьогодні"
+        return t("day_today")
     if delta == 1:
-        return "завтра"
+        return t("day_tomorrow")
     if delta == -1:
-        return "вчора"
-    label = f"{WEEKDAYS_SHORT[d.weekday()]}, {d.day} {MONTHS[d.month - 1]}"
+        return t("day_yesterday")
+    label = f"{weekdays()[d.weekday()]}, {d.day} {months()[d.month - 1]}"
     if d.year != today.year:
         label += f" {d.year}"
     return label
@@ -55,7 +52,7 @@ def task_meta(task: dict, today: date) -> str:
         if task.get("due_time"):
             due += f" {task['due_time']}"
         if task["due_date"] < today.isoformat():
-            due = f"прострочено: {due}"
+            due = t("overdue", due=due)
         bits.append(due)
     if task.get("project"):
         bits.append(f"#{task['project']}")
